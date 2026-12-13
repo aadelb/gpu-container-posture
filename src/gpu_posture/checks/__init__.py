@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from gpu_posture.checks import config, docker_exposure, toolkit
+from gpu_posture.checks import config, containers, docker_exposure, gpu, toolkit
 from gpu_posture.models import Finding
 from gpu_posture.probes import HostView
 
@@ -14,6 +14,8 @@ CHECK_GROUPS: tuple[CheckGroup, ...] = (
     toolkit.run_checks,
     config.run_checks,
     docker_exposure.run_checks,
+    containers.run_checks,
+    gpu.run_checks,
 )
 
 __all__ = ["CHECK_GROUPS", "CheckGroup", "run_all_checks"]
