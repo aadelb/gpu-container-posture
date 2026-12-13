@@ -1,0 +1,11 @@
+{
+  "default-runtime": "runc",
+  "hosts": ["unix:///run/user/1000/docker.sock"],
+  "runtimes": {
+    "nvidia": {
+      "path": "nvidia-container-runtime",
+      "runtimeArgs": []
+    }
+  },
+  "no-new-privileges": true
+}

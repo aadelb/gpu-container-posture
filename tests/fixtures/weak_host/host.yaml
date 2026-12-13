@@ -1,0 +1,73 @@
+# Recorded probe outputs for a deliberately weak GPU container host.
+current_user: investigator
+commands:
+  "nvidia-ctk --version":
+    returncode: 0
+    stdout: "NVIDIA Container Toolkit CLI version 1.15.1 (commit 5a0d2c1)\n"
+    stderr: ""
+  "getent group docker":
+    returncode: 0
+    stdout: "docker:x:999:alice,bob\n"
+    stderr: ""
+  "docker info --format {{json .SecurityOptions}}":
+    returncode: 0
+    stdout: "[\"name=apparmor\",\"name=seccomp,profile=builtin\"]\n"
+    stderr: ""
+  "docker ps -q":
+    returncode: 0
+    stdout: "a1b2c3d4e5f6\n0f9e8d7c6b5a\n"
+    stderr: ""
+  "docker inspect a1b2c3d4e5f6":
+    returncode: 0
+    stdout: |
+      [{"Name": "/gpu-trainer",
+        "Config": {"Image": "nvidia/cuda:12.4.1-base-ubuntu22.04", "User": "",
+                   "Env": ["PATH=/usr/local/sbin:/usr/local/bin", "NVIDIA_VISIBLE_DEVICES=all"]},
+        "HostConfig": {"Privileged": true, "PidMode": "host", "IpcMode": "",
+                       "NetworkMode": "bridge", "CapAdd": ["SYS_ADMIN", "NET_ADMIN"]},
+        "Mounts": [{"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"},
+                   {"Type": "bind", "Source": "/etc", "Destination": "/host-etc"}]}]
+    stderr: ""
+  "docker inspect 0f9e8d7c6b5a":
+    returncode: 0
+    stdout: |
+      [{"Name": "/notebook",
+        "Config": {"Image": "jupyter/tensorflow-notebook:latest", "User": "1000:1000",
+                   "Env": ["NVIDIA_VISIBLE_DEVICES=0"]},
+        "HostConfig": {"Privileged": false, "PidMode": "", "IpcMode": "host",
+                       "NetworkMode": "host", "CapAdd": []},
+        "Mounts": []}]
+    stderr: ""
+  "nvidia-smi --query-gpu=driver_version --format=csv,noheader":
+    returncode: 0
+    stdout: "550.54.15\n550.54.15\n"
+    stderr: ""
+  "nvidia-smi --query-gpu=persistence_mode --format=csv,noheader":
+    returncode: 0
+    stdout: "Disabled\nDisabled\n"
+    stderr: ""
+  "nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader":
+    returncode: 0
+    stdout: "Disabled\nDisabled\n"
+    stderr: ""
+  "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader":
+    returncode: 0
+    stdout: "GPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a, 4242, python\nGPU-8c1d4e6f-2a3b-4c5d-8e9f-0a1b2c3d4e5f, 5100, /usr/bin/dcgm\nGPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a, 6200, /usr/bin/tritonserver\n"
+    stderr: ""
+  "ps -o user:64= -p 4242":
+    returncode: 0
+    stdout: "alice\n"
+    stderr: ""
+  "ps -o user:64= -p 5100":
+    returncode: 0
+    stdout: "root\n"
+    stderr: ""
+  "ps -o user:64= -p 6200":
+    returncode: 0
+    stdout: "bob\n"
+    stderr: ""
+stats:
+  "/var/run/docker.sock":
+    mode: "0666"
+    uid: 0
+    gid: 132
