@@ -48,7 +48,10 @@ Members of the `docker` group (root-equivalent), the mode, owner and group of
 `/var/run/docker.sock` (the group name is resolved via `getent`), TCP listeners
 in `daemon.json` `hosts` (any letter case of the scheme, or bare `host:port`
 entries) without `tlsverify`, and the presence of user-namespace remapping,
-rootless mode and a `no-new-privileges` default.
+rootless mode and a `no-new-privileges` default. `docker-userns-remap` and
+`docker-rootless` report `unknown` when `docker info` is not readable (no root,
+no docker group) — user namespaces can also come from dockerd flags in a
+systemd unit, which only `docker info` reveals.
 
 **Running containers** (`container-*`; `containers-readable` and
 `containers-running` report access problems or an empty host — needs Docker API
@@ -59,9 +62,14 @@ mounts of whole sensitive host directories (`/`, `/etc`, `/proc`, `/sys`,
 `/dev`, `/run`; individual file mounts such as `/etc/localtime` are the
 recommended narrow form), `CapAdd: SYS_ADMIN` (with or without the `CAP_`
 prefix, or `ALL`), requests for every GPU — `--gpus all` via
-`HostConfig.DeviceRequests`, the CDI device `nvidia.com/gpu=all`, or an
-*effective* `NVIDIA_VISIBLE_DEVICES=all` (image-baked values are only counted
-when the container actually runs under the NVIDIA runtime) — unpinned images
+`HostConfig.DeviceRequests`, `--gpus '"device=all"'` (a DeviceIDs list of
+`all`), the CDI device `nvidia.com/gpu=all`, or an *effective*
+`NVIDIA_VISIBLE_DEVICES=all`. Image-baked values only count when nothing
+pins the devices for the container: an explicit `--gpus` device list or count,
+or CDI device names, make the engine derive the variable from the request at
+start (docker inspect never shows the appended value), and an explicit
+non-NVIDIA `--runtime` (e.g. `runc`) opts out of a daemon `default-runtime:
+nvidia` — unpinned images
 (a floating tag such as `latest`, or no digest), and running as root (including
 `--user 0:1000`-style specs).
 
@@ -69,11 +77,15 @@ when the container actually runs under the NVIDIA runtime) — unpinned images
 `gpu-process-isolation`)
 Driver version from `nvidia-smi` (reported only), persistence mode and MIG
 partitioning (driver values `N/A`, `[N/A]` and `[Not Supported]` are treated as
-not reported, not as enabled or disabled), and GPU sharing by account:
-compute processes from two or more distinct non-root accounts fail, a single
+not reported, not as enabled or disabled), and GPU sharing by account, judged
+per device: compute apps are grouped by `gpu_uuid`, and two or more distinct
+non-root accounts on the *same* GPU fail — tenants pinned to separate GPUs pass
+(that is the check's own remediation). Process owners are resolved with a full
+width `ps` column (`user:64=`) so long usernames stay distinct; a single
 account passes no matter who runs the audit, hidden owners (hidepid) report
-`unknown`, and root-only workloads pass with an explicit note that
-per-workload attribution is impossible.
+`unknown`, root-only workloads pass with an explicit note that per-workload
+attribution is impossible, and root processes co-resident with the single
+tenant are called out in the summary rather than hidden.
 
 Every finding carries a severity (`high` / `medium` / `low` / `info`), a status
 (`pass` / `fail` / `unknown`), evidence and a remediation. `--fail-on
@@ -116,189 +128,192 @@ raise SystemExit(run_checks_command(
 ```
 
 ```text
-gpu-posture: GPU container host posture
-
-  check                           severity   status   detail
- ──────────────────────────────────────────────────────────────────────────────────────────────────
-  container-docker-socket-mount   high       fail     1 of 2 running container(s) mount the Docker
-                                                      socket
-                                                      gpu-trainer (/var/run/docker.sock ->
-                                                      /var/run/docker.sock)
-                                                      remediation: do not bind-mount docker.sock
-                                                      into containers; it is root-equivalent
-  container-host-etc-mounts       high       fail     1 of 2 running container(s) mount sensitive
-                                                      host directories
-                                                      gpu-trainer (/etc -> /host-etc)
-                                                      remediation: bind-mount only the specific
-                                                      files a container needs, never whole
-                                                      directories such as /, /etc, /proc, /sys,
-                                                      /dev or /run
-  container-host-namespaces       high       fail     2 of 2 running container(s) share host
-                                                      namespaces
-                                                      gpu-trainer (host PID namespace); notebook
-                                                      (host IPC namespace, host network namespace)
-                                                      remediation: remove pid:host, ipc:host and
-                                                      network_mode: host unless the workload
-                                                      demands them
-  container-privileged            high       fail     1 of 2 running container(s) run in
-                                                      privileged mode
-                                                      gpu-trainer (full device and kernel access
-                                                      via --privileged)
-                                                      remediation: drop --privileged and grant
-                                                      only the capabilities and device access
-                                                      actually needed
-  container-sysadmin-capability   high       fail     1 of 2 running container(s) add the
-                                                      SYS_ADMIN capability
-                                                      gpu-trainer (CapAdd includes SYS_ADMIN)
-                                                      remediation: remove SYS_ADMIN (and ALL) from
-                                                      CapAdd; SYS_ADMIN enables mount, namespace
-                                                      and ptrace operations
-  docker-socket-permissions       high       fail     /var/run/docker.sock is world-accessible
-                                                      mode 0666 (world bits set); any local
-                                                      account can drive the Docker API
-                                                      remediation: chmod 0660 /var/run/docker.sock
-                                                      and keep it owned root:docker
-  docker-tcp-listener             high       fail     Docker daemon listens on TCP without
-                                                      verified client certificates
-                                                      hosts: tcp://0.0.0.0:2375; tlsverify is not
-                                                      enabled — an unauthenticated Docker API is a
-                                                      one-step host takeover
-                                                      remediation: remove tcp:// hosts, or set
-                                                      tlsverify with a CA and per-client
-                                                      certificates
-  toolkit-version                 high       fail     nvidia-container-toolkit 1.15.1 is affected
-                                                      by 3 bundled advisories
-                                                      CVE-2024-0132 (Container escape via
-                                                      time-of-check/time-of-use (TOCTOU) race when
-                                                      mounting container directories; fixed in
-                                                      1.16.2, affected < 1.16.2); CVE-2025-23359
-                                                      (Container escape; incomplete fix for
-                                                      CVE-2024-0132; fixed in 1.17.4, affected <
-                                                      1.17.4); CVE-2025-23266 (Container escape
-                                                      via control of the hook execution
-                                                      environment; fixed in 1.17.8, affected <
-                                                      1.17.8, and the 1.18.0-rc.1 pre-release)
-                                                      [version 1.15.1 via nvidia-ctk --version]
-                                                      remediation: upgrade
-                                                      nvidia-container-toolkit to 1.17.8 or later
-                                                      and restart the running GPU containers so
-                                                      they pick up the fixed binaries
-  container-all-gpus              medium     fail     1 of 2 running container(s) request every
-                                                      GPU (--gpus all, CDI all, or
-                                                      NVIDIA_VISIBLE_DEVICES=all)
-                                                      gpu-trainer (NVIDIA_VISIBLE_DEVICES=all on
-                                                      image nvidia/cuda:12.4.1-base-ubuntu22.04)
-                                                      remediation: pin the devices the workload
-                                                      needs: --gpus with a device list, CDI device
-                                                      names, or a pinned NVIDIA_VISIBLE_DEVICES
-  container-root-user             medium     fail     1 of 2 running container(s) run as root
-                                                      gpu-trainer (User '' resolves to uid 0)
-                                                      remediation: set a non-root User in the
-                                                      image or --user on docker run
-  docker-default-runtime          medium     fail     default container runtime is 'nvidia'
-                                                      every container is created through the
-                                                      NVIDIA runtime and its injection hooks, even
-                                                      workloads that need no GPU
-                                                      remediation: keep runc as default-runtime
-                                                      and opt in per service (docker run --runtime
-                                                      nvidia, or runtime: nvidia in compose)
-  docker-group-members            medium     fail     2 account(s) hold root-equivalent docker
-                                                      group membership
-                                                      docker group members: alice, bob —
-                                                      membership of the docker group is
-                                                      root-equivalent: it grants unrestricted
-                                                      access to the Docker API and to every host
-                                                      file via bind mounts
-                                                      remediation: remove routine accounts from
-                                                      the docker group and drive Docker through a
-                                                      restricted proxy where possible
-  gpu-process-isolation           medium     fail     GPU compute processes from multiple accounts
-                                                      are visible: alice, bob
-                                                      pid 4242 (python) as alice; pid 5100
-                                                      (/usr/bin/dcgm) as root; pid 6200
-                                                      (/usr/bin/tritonserver) as bob
-                                                      remediation: GPU memory is shared per
-                                                      device; co-tenants can interact with other
-                                                      workloads' contexts — separate tenants per
-                                                      GPU or MIG slice
-  toolkit-cuda-compat-libs        medium     fail     containers may mount CUDA compatibility
-                                                      libraries onto the host
-                                                      features.allow-cuda-compat-libs-from-contain
-                                                      er = true
-                                                      remediation: set
-                                                      allow-cuda-compat-libs-from-container =
-                                                      false unless the fleet explicitly relies on
-                                                      forward compatibility, and prefer CDI mode
-  toolkit-no-cgroups              medium     fail     device cgroup isolation is disabled
-                                                      (no-cgroups = true)
-                                                      libnvidia-container injects every GPU and
-                                                      device node into each container that
-                                                      requests any device, ignoring the device
-                                                      cgroup scope
-                                                      remediation: set no-cgroups = false under
-                                                      [nvidia-container-cli] so device isolation
-                                                      is enforced
-  container-image-pinning         low        fail     2 of 2 running container(s) run from
-                                                      unpinned images
-                                                      gpu-trainer (image
-                                                      'nvidia/cuda:12.4.1-base-ubuntu22.04' has a
-                                                      mutable tag but no digest); notebook (image
-                                                      'jupyter/tensorflow-notebook:latest' has a
-                                                      floating tag and no digest)
-                                                      remediation: reference images by digest
-                                                      (@sha256:...) so runtime pulls cannot drift
-  docker-no-new-privileges        low        fail     containers may gain privileges through
-                                                      setuid binaries
-                                                      daemon.json sets no default;
-                                                      no-new-privileges blocks setuid/suid
-                                                      escalation inside containers
-                                                      remediation: set no-new-privileges per
-                                                      container (--security-opt no-new-privileges)
-                                                      or as a daemon default where the engine
-                                                      supports it
-  docker-rootless                 low        fail     dockerd runs as root (not rootless)
-                                                      docker info security options do not mention
-                                                      rootless
-                                                      remediation: run rootless Docker where the
-                                                      GPU driver and toolkit support it
-  docker-userns-remap             low        fail     containers run as root without user
-                                                      namespace remapping
-                                                      no userns-remap in daemon.json and no userns
-                                                      in docker info security options
-                                                      remediation: set "userns-remap": "default"
-                                                      in daemon.json where workloads tolerate it
-  gpu-mig-mode                    low        fail     MIG partitioning is disabled; each GPU is
-                                                      one shared device
-                                                      mig.mode.current per GPU: Disabled, Disabled
-                                                      remediation: enable MIG to give workloads
-                                                      isolated GPU slices where the hardware
-                                                      supports it
-  gpu-persistence-mode            low        fail     persistence mode disabled on 2 of 2 GPU(s)
-                                                      without persistence the driver initialises
-                                                      and tears down per client, adding churn and
-                                                      inconsistent device state
-                                                      remediation: enable persistence mode
-                                                      (nvidia-smi -pm 1) or run
-                                                      nvidia-persistenced
-  toolkit-ldconfig-path           low        fail     ldconfig resolves inside the container
-                                                      rootfs
-                                                      ldconfig = '/tmp/host-ldconfig' (no leading
-                                                      @)
-                                                      remediation: prefix the path with @ so the
-                                                      host's ldconfig binary is used; a
-                                                      container-relative path lets a compromised
-                                                      container influence host library loading
-  cdi-specs                       info       pass     no CDI specs found under /etc/cdi or
-                                                      /var/run/cdi
-                                                      the toolkit runs in legacy device-injection
-                                                      mode rather than CDI
-                                                      remediation: prefer CDI specs (nvidia-ctk
-                                                      cdi generate) for narrower, nameable device
-                                                      access
-  gpu-driver                      info       pass     NVIDIA driver 550.54.15 on 2 GPU(s)
-                                                      (reported, not matched against CVEs)
-                                                      driver_version per GPU: 550.54.15, 550.54.15
-
+gpu-posture: GPU container host posture                                                             
+                                                                                                    
+  check                           severity   status   detail                                        
+ ────────────────────────────────────────────────────────────────────────────────────────────────── 
+  container-docker-socket-mount   high       fail     1 of 2 running container(s) mount the Docker  
+                                                      socket                                        
+                                                      gpu-trainer (/var/run/docker.sock ->          
+                                                      /var/run/docker.sock)                         
+                                                      remediation: do not bind-mount docker.sock    
+                                                      into containers; it is root-equivalent        
+  container-host-etc-mounts       high       fail     1 of 2 running container(s) mount sensitive   
+                                                      host directories                              
+                                                      gpu-trainer (/etc -> /host-etc)               
+                                                      remediation: bind-mount only the specific     
+                                                      files a container needs, never whole          
+                                                      directories such as /, /etc, /proc, /sys,     
+                                                      /dev or /run                                  
+  container-host-namespaces       high       fail     2 of 2 running container(s) share host        
+                                                      namespaces                                    
+                                                      gpu-trainer (host PID namespace); notebook    
+                                                      (host IPC namespace, host network namespace)  
+                                                      remediation: remove pid:host, ipc:host and    
+                                                      network_mode: host unless the workload        
+                                                      demands them                                  
+  container-privileged            high       fail     1 of 2 running container(s) run in            
+                                                      privileged mode                               
+                                                      gpu-trainer (full device and kernel access    
+                                                      via --privileged)                             
+                                                      remediation: drop --privileged and grant      
+                                                      only the capabilities and device access       
+                                                      actually needed                               
+  container-sysadmin-capability   high       fail     1 of 2 running container(s) add the           
+                                                      SYS_ADMIN capability                          
+                                                      gpu-trainer (CapAdd includes SYS_ADMIN)       
+                                                      remediation: remove SYS_ADMIN (and ALL) from  
+                                                      CapAdd; SYS_ADMIN enables mount, namespace    
+                                                      and ptrace operations                         
+  docker-socket-permissions       high       fail     /var/run/docker.sock is world-accessible      
+                                                      mode 0666 (world bits set); any local         
+                                                      account can drive the Docker API              
+                                                      remediation: chmod 0660 /var/run/docker.sock  
+                                                      and keep it owned root:docker                 
+  docker-tcp-listener             high       fail     Docker daemon listens on TCP without          
+                                                      verified client certificates                  
+                                                      hosts: tcp://0.0.0.0:2375; tlsverify is not   
+                                                      enabled — an unauthenticated Docker API is a  
+                                                      one-step host takeover                        
+                                                      remediation: remove tcp:// hosts, or set      
+                                                      tlsverify with a CA and per-client            
+                                                      certificates                                  
+  toolkit-version                 high       fail     nvidia-container-toolkit 1.15.1 is affected   
+                                                      by 3 bundled advisories                       
+                                                      CVE-2024-0132 (Container escape via           
+                                                      time-of-check/time-of-use (TOCTOU) race when  
+                                                      mounting container directories; fixed in      
+                                                      1.16.2, affected < 1.16.2); CVE-2025-23359    
+                                                      (Container escape; incomplete fix for         
+                                                      CVE-2024-0132; fixed in 1.17.4, affected <    
+                                                      1.17.4); CVE-2025-23266 (Container escape     
+                                                      via control of the hook execution             
+                                                      environment; fixed in 1.17.8, affected <      
+                                                      1.17.8, and the 1.18.0-rc.1 pre-release)      
+                                                      [version 1.15.1 via nvidia-ctk --version]     
+                                                      remediation: upgrade                          
+                                                      nvidia-container-toolkit to 1.17.8 or later   
+                                                      and restart the running GPU containers so     
+                                                      they pick up the fixed binaries               
+  container-all-gpus              medium     fail     1 of 2 running container(s) request every     
+                                                      GPU (--gpus all, CDI all, or                  
+                                                      NVIDIA_VISIBLE_DEVICES=all)                   
+                                                      gpu-trainer (NVIDIA_VISIBLE_DEVICES=all on    
+                                                      image nvidia/cuda:12.4.1-base-ubuntu22.04)    
+                                                      remediation: pin the devices the workload     
+                                                      needs: --gpus with a device list, CDI device  
+                                                      names, or a pinned NVIDIA_VISIBLE_DEVICES     
+  container-root-user             medium     fail     1 of 2 running container(s) run as root       
+                                                      gpu-trainer (User '' resolves to uid 0)       
+                                                      remediation: set a non-root User in the       
+                                                      image or --user on docker run                 
+  docker-default-runtime          medium     fail     default container runtime is 'nvidia'         
+                                                      every container is created through the        
+                                                      NVIDIA runtime and its injection hooks, even  
+                                                      workloads that need no GPU                    
+                                                      remediation: keep runc as default-runtime     
+                                                      and opt in per service (docker run --runtime  
+                                                      nvidia, or runtime: nvidia in compose)        
+  docker-group-members            medium     fail     2 account(s) hold root-equivalent docker      
+                                                      group membership                              
+                                                      docker group members: alice, bob —            
+                                                      membership of the docker group is             
+                                                      root-equivalent: it grants unrestricted       
+                                                      access to the Docker API and to every host    
+                                                      file via bind mounts                          
+                                                      remediation: remove routine accounts from     
+                                                      the docker group and drive Docker through a   
+                                                      restricted proxy where possible               
+  gpu-process-isolation           medium     fail     GPU compute processes from multiple accounts  
+                                                      share one device: alice, bob                  
+                                                      gpu GPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a  
+                                                      pid 4242 (python) as alice; gpu               
+                                                      GPU-8c1d4e6f-2a3b-4c5d-8e9f-0a1b2c3d4e5f pid  
+                                                      5100 (/usr/bin/dcgm) as root; gpu             
+                                                      GPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a pid  
+                                                      6200 (/usr/bin/tritonserver) as bob           
+                                                      remediation: GPU memory is shared per         
+                                                      device; co-tenants can interact with other    
+                                                      workloads' contexts — separate tenants per    
+                                                      GPU or MIG slice                              
+  toolkit-cuda-compat-libs        medium     fail     containers may mount CUDA compatibility       
+                                                      libraries onto the host                       
+                                                      features.allow-cuda-compat-libs-from-contain  
+                                                      er = true                                     
+                                                      remediation: set                              
+                                                      allow-cuda-compat-libs-from-container =       
+                                                      false unless the fleet explicitly relies on   
+                                                      forward compatibility, and prefer CDI mode    
+  toolkit-no-cgroups              medium     fail     device cgroup isolation is disabled           
+                                                      (no-cgroups = true)                           
+                                                      libnvidia-container injects every GPU and     
+                                                      device node into each container that          
+                                                      requests any device, ignoring the device      
+                                                      cgroup scope                                  
+                                                      remediation: set no-cgroups = false under     
+                                                      [nvidia-container-cli] so device isolation    
+                                                      is enforced                                   
+  container-image-pinning         low        fail     2 of 2 running container(s) run from          
+                                                      unpinned images                               
+                                                      gpu-trainer (image                            
+                                                      'nvidia/cuda:12.4.1-base-ubuntu22.04' has a   
+                                                      mutable tag but no digest); notebook (image   
+                                                      'jupyter/tensorflow-notebook:latest' has a    
+                                                      floating tag and no digest)                   
+                                                      remediation: reference images by digest       
+                                                      (@sha256:...) so runtime pulls cannot drift   
+  docker-no-new-privileges        low        fail     containers may gain privileges through        
+                                                      setuid binaries                               
+                                                      daemon.json sets no default;                  
+                                                      no-new-privileges blocks setuid/suid          
+                                                      escalation inside containers                  
+                                                      remediation: set no-new-privileges per        
+                                                      container (--security-opt no-new-privileges)  
+                                                      or as a daemon default where the engine       
+                                                      supports it                                   
+  docker-rootless                 low        fail     dockerd runs as root (not rootless)           
+                                                      docker info security options do not mention   
+                                                      rootless                                      
+                                                      remediation: run rootless Docker where the    
+                                                      GPU driver and toolkit support it             
+  docker-userns-remap             low        fail     containers run as root without user           
+                                                      namespace remapping                           
+                                                      no userns-remap in daemon.json and no userns  
+                                                      in docker info security options               
+                                                      remediation: set "userns-remap": "default"    
+                                                      in daemon.json where workloads tolerate it    
+  gpu-mig-mode                    low        fail     MIG partitioning is disabled; each GPU is     
+                                                      one shared device                             
+                                                      mig.mode.current per GPU: Disabled, Disabled  
+                                                      remediation: enable MIG to give workloads     
+                                                      isolated GPU slices where the hardware        
+                                                      supports it                                   
+  gpu-persistence-mode            low        fail     persistence mode disabled on 2 of 2 GPU(s)    
+                                                      without persistence the driver initialises    
+                                                      and tears down per client, adding churn and   
+                                                      inconsistent device state                     
+                                                      remediation: enable persistence mode          
+                                                      (nvidia-smi -pm 1) or run                     
+                                                      nvidia-persistenced                           
+  toolkit-ldconfig-path           low        fail     ldconfig resolves inside the container        
+                                                      rootfs                                        
+                                                      ldconfig = '/tmp/host-ldconfig' (no leading   
+                                                      @)                                            
+                                                      remediation: prefix the path with @ so the    
+                                                      host's ldconfig binary is used; a             
+                                                      container-relative path lets a compromised    
+                                                      container influence host library loading      
+  cdi-specs                       info       pass     no CDI specs found under /etc/cdi or          
+                                                      /var/run/cdi                                  
+                                                      the toolkit runs in legacy device-injection   
+                                                      mode rather than CDI                          
+                                                      remediation: prefer CDI specs (nvidia-ctk     
+                                                      cdi generate) for narrower, nameable device   
+                                                      access                                        
+  gpu-driver                      info       pass     NVIDIA driver 550.54.15 on 2 GPU(s)           
+                                                      (reported, not matched against CVEs)          
+                                                      driver_version per GPU: 550.54.15, 550.54.15  
+                                                                                                    
 22 fail, 0 unknown, 2 pass — fail-on: low (threshold breached, exit 1)
 ```
 
@@ -346,10 +361,11 @@ consumption from CI or a config-management pipeline.
   accepted, matching the remediation's own advice. A container's GPU wiring is
   judged from `docker inspect` plus the daemon's `default-runtime`; an
   `NVIDIA_VISIBLE_DEVICES=all` baked into an image is inert (and unflagged)
-  unless something actually routes the container through the NVIDIA hooks.
-- GPU process isolation counts *accounts*, not containers: workloads that all
-  run as root share a device indistinguishably, which the finding says in its
-  text rather than pretending to attribute.
+  unless something actually routes the container through the NVIDIA hooks —
+  and an explicit device pin (`--gpus` list/count or CDI names) overrides it.
+- GPU process isolation counts *accounts per device* (`gpu_uuid`), not
+  containers: workloads that all run as root share a device indistinguishably,
+  which the finding says in its text rather than pretending to attribute.
 - Root or docker-group membership is required for the container and some
   daemon checks; without it those findings are `unknown`, not `pass`.
 - The tool is strictly read-only and offers no remediation automation.
