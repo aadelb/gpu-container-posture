@@ -16,5 +16,4 @@ dist/
 coverage.xml
 htmlcov/
 
-# graphify code maps are never committed
 graphify-out/
