@@ -52,15 +52,25 @@ def test_check_table_weak_host_default_fail_on_high(
     assert "toolkit-version" in capsys.readouterr().out
 
 
-def test_check_medium_threshold_counts_medium_only(
-    weak_host: FakeHostView, hardened_host: FakeHostView
-) -> None:
-    # weak host fails at every threshold; hardened passes even at low.
-    assert main(["check", "--format", "json"], host_factory=lambda: weak_host) == 1
-    hardened_code = main(
-        ["check", "--format", "json", "--fail-on", "low"], host_factory=lambda: hardened_host
+def test_check_medium_threshold_ignores_low_only_host(tmp_path: Path) -> None:
+    # A host whose worst failure is MEDIUM exits 1 at --fail-on medium; a
+    # host with only LOW failures exits 0 there (and 1 at --fail-on low).
+    medium_dir = tmp_path / "medium"
+    medium_dir.mkdir()
+    write_host(medium_dir)
+    config_dir = medium_dir / "files" / "etc" / "nvidia-container-runtime"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "[nvidia-container-cli]\nno-cgroups = true\n", encoding="utf-8"
     )
-    assert hardened_code == 0
+    medium_host = FakeHostView(medium_dir)
+    assert main(["check", "--fail-on", "medium"], host_factory=lambda: medium_host) == 1
+
+    low_dir = tmp_path / "low-only"
+    low_dir.mkdir()
+    low_host = FakeHostView(write_host(low_dir))  # userns/nnp fail at LOW only
+    assert main(["check", "--fail-on", "medium"], host_factory=lambda: low_host) == 0
+    assert main(["check", "--fail-on", "low"], host_factory=lambda: low_host) == 1
 
 
 def test_advisories_lists_bundled_data(capsys: pytest.CaptureFixture[str]) -> None:
