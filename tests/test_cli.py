@@ -68,7 +68,7 @@ def test_check_medium_threshold_ignores_low_only_host(tmp_path: Path) -> None:
 
     low_dir = tmp_path / "low-only"
     low_dir.mkdir()
-    low_host = FakeHostView(write_host(low_dir))  # userns/nnp fail at LOW only
+    low_host = FakeHostView(write_host(low_dir))  # nnp fails at LOW only
     assert main(["check", "--fail-on", "medium"], host_factory=lambda: low_host) == 0
     assert main(["check", "--fail-on", "low"], host_factory=lambda: low_host) == 1
 

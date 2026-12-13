@@ -52,6 +52,7 @@ def test_bare_host_reports_unknowns(tmp_path: Path) -> None:
     assert findings["docker-group-members"].status is Status.UNKNOWN
     rootless = findings["docker-rootless"]
     assert rootless.status is Status.UNKNOWN
+    assert findings["docker-userns-remap"].status is Status.UNKNOWN
     assert findings["docker-tcp-listener"].status is Status.PASS
 
 
@@ -118,9 +119,37 @@ def test_tcp_scheme_case_and_bare_host_port_detected(tmp_path: Path) -> None:
 
 
 def test_empty_userns_remap_is_not_treated_as_enabled(tmp_path: Path) -> None:
-    host = _daemon_json_host(tmp_path, "userns-empty", '{"userns-remap": ""}')
+    case_dir = tmp_path / "userns-empty"
+    case_dir.mkdir()
+    docker_dir = case_dir / "files" / "etc" / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "daemon.json").write_text('{"userns-remap": ""}', encoding="utf-8")
+    host = FakeHostView(
+        write_host(
+            case_dir,
+            commands={
+                "docker info --format {{json .SecurityOptions}}": {
+                    "returncode": 0,
+                    "stdout": '["name=seccomp,profile=builtin"]\n',
+                    "stderr": "",
+                }
+            },
+        )
+    )
+    assert by_id(host)["docker-userns-remap"].status is Status.FAIL
+
+
+def test_userns_unknown_when_docker_info_unreadable(tmp_path: Path) -> None:
+    # daemon.json readable but no userns-remap key, and docker info needs
+    # root/docker-group: userns may still come from dockerd flags, so the
+    # check must report unknown instead of failing on unread evidence.
+    host = _daemon_json_host(
+        tmp_path, "userns-unknown", '{"hosts": ["unix:///var/run/docker.sock"]}'
+    )
     finding = by_id(host)["docker-userns-remap"]
-    assert finding.status is Status.FAIL
+    assert finding.status is Status.UNKNOWN
+    assert finding.severity is Severity.LOW
+    assert "docker info is not readable" in finding.evidence
 
 
 def test_socket_scoped_to_docker_group_names_it(tmp_path: Path) -> None:

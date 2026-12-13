@@ -222,7 +222,6 @@ def _is_tcp_host(host: str) -> bool:
 
 def _userns_finding(daemon: dict[str, Any] | None, security_options: list[str] | None) -> Finding:
     remap = daemon.get("userns-remap") if daemon is not None else None
-    userns_flag = security_options is not None and any("userns" in opt for opt in security_options)
     if remap:
         return Finding(
             check_id="docker-userns-remap",
@@ -231,7 +230,22 @@ def _userns_finding(daemon: dict[str, Any] | None, security_options: list[str] |
             summary="containers run under user namespace remapping",
             evidence=f"userns-remap = {remap!r}",
         )
-    if userns_flag:
+    if security_options is None:
+        # userns can also come from dockerd flags (a systemd unit drop-in),
+        # which only `docker info` reveals; an unprivileged run must report
+        # unknown rather than fail on evidence it could not read.
+        where = "daemon.json sets no userns-remap" if daemon is not None else "no daemon.json found"
+        return Finding(
+            check_id="docker-userns-remap",
+            severity=Severity.LOW,
+            status=Status.UNKNOWN,
+            summary="user namespace remapping could not be determined",
+            evidence=(
+                f"{where}; docker info is not readable without root or docker group membership"
+            ),
+            remediation="re-run with docker access to determine user namespace mode",
+        )
+    if any("userns" in opt for opt in security_options):
         return Finding(
             check_id="docker-userns-remap",
             severity=Severity.LOW,
