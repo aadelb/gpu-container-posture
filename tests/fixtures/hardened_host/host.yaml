@@ -1,0 +1,47 @@
+# Recorded probe outputs for a hardened GPU container host (rootless Docker).
+current_user: investigator
+commands:
+  "nvidia-ctk --version":
+    returncode: 0
+    stdout: "NVIDIA Container Toolkit CLI version 1.17.8 (commit 9f8e7d6)\n"
+    stderr: ""
+  "getent group docker":
+    returncode: 0
+    stdout: "docker:x:998:\n"
+    stderr: ""
+  "docker info --format {{json .SecurityOptions}}":
+    returncode: 0
+    stdout: "[\"name=seccomp,profile=builtin\",\"name=rootless\",\"name=userns\"]\n"
+    stderr: ""
+  "docker ps -q":
+    returncode: 0
+    stdout: "7c3b9a1f0d2e\n"
+    stderr: ""
+  "docker inspect 7c3b9a1f0d2e":
+    returncode: 0
+    stdout: |
+      [{"Name": "/inference-server",
+        "Config": {"Image": "ghcr.io/example/inference-server@sha256:8c1f0d21ab34",
+                   "User": "65532:65532",
+                   "Env": ["NVIDIA_VISIBLE_DEVICES=CDI"]},
+        "HostConfig": {"Privileged": false, "PidMode": "", "IpcMode": "private",
+                       "NetworkMode": "bridge", "CapAdd": []},
+        "Mounts": []}]
+    stderr: ""
+  "nvidia-smi --query-gpu=driver_version --format=csv,noheader":
+    returncode: 0
+    stdout: "565.57.01\n"
+    stderr: ""
+  "nvidia-smi --query-gpu=persistence_mode --format=csv,noheader":
+    returncode: 0
+    stdout: "Enabled\n"
+    stderr: ""
+  "nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader":
+    returncode: 0
+    stdout: "Enabled\n"
+    stderr: ""
+  "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader":
+    returncode: 0
+    stdout: ""
+    stderr: ""
+stats: {}

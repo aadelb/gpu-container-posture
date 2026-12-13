@@ -1,0 +1,7 @@
+# Hardened NVIDIA Container Toolkit configuration.
+[nvidia-container-cli]
+load-kmods = true
+ldconfig = "@/sbin/ldconfig.real"
+
+[features]
+allow-cuda-compat-libs-from-container = false

@@ -1,0 +1,7 @@
+# Deliberately weak NVIDIA Container Toolkit configuration.
+[nvidia-container-cli]
+no-cgroups = true
+ldconfig = "/tmp/host-ldconfig"
+
+[features]
+allow-cuda-compat-libs-from-container = true

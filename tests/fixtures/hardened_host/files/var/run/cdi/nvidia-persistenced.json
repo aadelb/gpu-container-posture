@@ -1,0 +1,12 @@
+{
+  "cdiVersion": "0.6.0",
+  "kind": "nvidia.com/persistenced",
+  "devices": [
+    {
+      "name": "all",
+      "containerEdits": {
+        "env": ["NVIDIA_VISIBLE_DEVICES=void"]
+      }
+    }
+  ]
+}
