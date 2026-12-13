@@ -14,15 +14,20 @@ logger = logging.getLogger(__name__)
 
 COMPONENT = "nvidia-container-toolkit"
 
-# Probes tried in order; the first that yields a version wins.
+# Probes tried in order; the first that yields a version wins. The CLI probes
+# execute the installed binaries; the package queries name the
+# nvidia-container-toolkit package itself. nvidia-container-cli comes from the
+# separate libnvidia-container-tools package and is only a last resort: its
+# releases are version-locked to the toolkit from the same repository, but it
+# is not the package the advisories are filed against.
 _VERSION_PROBES: tuple[tuple[list[str], str], ...] = (
     (["nvidia-ctk", "--version"], "nvidia-ctk --version"),
-    (["nvidia-container-cli", "--version"], "nvidia-container-cli --version"),
     (
         ["dpkg-query", "-W", "-f", "${Version}", COMPONENT],
         "dpkg-query " + COMPONENT,
     ),
     (["rpm", "-q", "--qf", "%{VERSION}", COMPONENT], "rpm -q " + COMPONENT),
+    (["nvidia-container-cli", "--version"], "nvidia-container-cli --version"),
 )
 
 _NOT_DETECTED = (
@@ -73,6 +78,12 @@ def run_checks(view: HostView, advisories: list[Advisory] | None = None) -> list
     return [_evaluate(version, source, bundled)]
 
 
+def _is_affected(version: Version, advisory: Advisory) -> bool:
+    """PEP 440 comparison: pre-releases of the fix sort below it, and
+    explicitly listed later-branch candidates count as affected too."""
+    return version < advisory.fixed_version or version in advisory.also_affected
+
+
 def _evaluate(version: Version, source: str, advisories: list[Advisory]) -> Finding:
     component = [a for a in advisories if a.component == COMPONENT]
     if not component:
@@ -86,7 +97,7 @@ def _evaluate(version: Version, source: str, advisories: list[Advisory]) -> Find
             ),
             evidence=f"version {version} via {source}; no advisories loaded",
         )
-    affected = [a for a in component if version < a.fixed_version]
+    affected = [a for a in component if _is_affected(version, a)]
     if affected:
         detail = "; ".join(
             f"{a.advisory_id} ({a.title}; fixed in {a.fixed_version}, affected {a.affected})"

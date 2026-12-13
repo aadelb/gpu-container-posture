@@ -1,6 +1,9 @@
 # Advisory data bundled with gpu-container-posture.
 # Component versions are compared with packaging.version semantics:
-# an installed version strictly lower than `fixed` is affected.
+# an installed version strictly lower than `fixed` is affected — this
+# includes pre-releases of the fix itself (1.17.8-rc.1 < 1.17.8). Release
+# candidates of a LATER branch that still carry the bug sort above the
+# fix, so they are listed explicitly under `also-affected`.
 advisories:
   - id: CVE-2024-0132
     component: nvidia-container-toolkit
@@ -18,8 +21,12 @@ advisories:
     source: https://nvd.nist.gov/vuln/detail/CVE-2025-23359
   - id: CVE-2025-23266
     component: nvidia-container-toolkit
-    affected: "< 1.17.8"
+    affected: "< 1.17.8, and the 1.18.0-rc.1 pre-release"
     fixed: "1.17.8"
+    # NVIDIA's July 2025 bulletin: all versions up to and including 1.17.7
+    # are affected; the 1.18.0-rc.1 candidate (cut before the fix reached
+    # that branch) was affected as well.
+    also-affected: ["1.18.0-rc.1"]
     title: "Container escape via control of the hook execution environment"
     severity: high
     cvss: 9.0

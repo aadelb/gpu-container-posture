@@ -141,3 +141,60 @@ def test_unparseable_probe_output_is_logged(
     assert version is None
     assert source == ""
     assert any("cli built from source" in record.getMessage() for record in caplog.records)
+
+
+def _version_host(tmp_path: Path, stdout: str, subdir: str = "v") -> FakeHostView:
+    case_dir = tmp_path / subdir
+    case_dir.mkdir()
+    return FakeHostView(
+        write_host(
+            case_dir,
+            commands={"nvidia-ctk --version": {"returncode": 0, "stdout": stdout, "stderr": ""}},
+        )
+    )
+
+
+def test_pre_release_of_the_fix_is_flagged(tmp_path: Path) -> None:
+    # 1.17.8-rc.1 predates the final 1.17.8 fix and must not be truncated
+    # to a clean 1.17.8 (false PASS on every advisory fixed by 1.17.8).
+    host = _version_host(tmp_path, "NVIDIA Container Toolkit CLI version 1.17.8-rc.1\n")
+    (finding,) = toolkit.run_checks(host)
+    assert finding.status is Status.FAIL
+    assert "1.17.8rc1" in finding.summary
+
+
+def test_next_branch_pre_release_flagged_via_also_affected(tmp_path: Path) -> None:
+    # 1.18.0-rc.1 sorts ABOVE the 1.17.8 fix yet was affected by
+    # CVE-2025-23266; the advisory's also-affected list must catch it.
+    host = _version_host(tmp_path, "NVIDIA Container Toolkit CLI version 1.18.0-rc.1\n")
+    (finding,) = toolkit.run_checks(host)
+    assert finding.status is Status.FAIL
+    assert "CVE-2025-23266" in finding.evidence
+
+
+def test_package_query_preferred_over_container_cli(tmp_path: Path) -> None:
+    # nvidia-container-cli reports the version-locked but different
+    # libnvidia-container-tools package; the nvidia-container-toolkit
+    # package record must win when both are available.
+    host = FakeHostView(
+        write_host(
+            tmp_path,
+            commands={
+                "dpkg-query -W -f ${Version} nvidia-container-toolkit": {
+                    "returncode": 0,
+                    "stdout": "1.16.1-1\n",
+                    "stderr": "",
+                },
+                "nvidia-container-cli --version": {
+                    "returncode": 0,
+                    "stdout": "NVIDIA container CLI: 1.17.3\n",
+                    "stderr": "",
+                },
+            },
+        )
+    )
+    (finding,) = toolkit.run_checks(host)
+    assert finding.status is Status.FAIL
+    assert "via dpkg-query" in finding.evidence
+    assert "1.16.1" in finding.evidence
+    assert "1.17.3" not in finding.evidence
