@@ -9,7 +9,13 @@ from typing import Any
 
 import yaml
 
-from gpu_posture.probes import CommandResult, FileInfo, HostView
+from gpu_posture.probes import (
+    NOT_PRESENT,
+    CommandResult,
+    FileContents,
+    FileInfo,
+    HostView,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +30,13 @@ class FakeHostView(HostView):
           "nvidia-ctk --version": {returncode: 0, stdout: "...", stderr: ""}
         stats:
           "/var/run/docker.sock": {mode: "0666", uid: 0, gid: 132}
+        unreadable:
+          - "/etc/docker/daemon.json"
 
     A command with no recorded entry behaves as "binary not found" (run
-    returns None); a missing file under ``files/`` behaves as unreadable.
+    returns None); a missing file under ``files/`` behaves as absent and a
+    path listed under ``unreadable`` behaves as present but not readable
+    (e.g. mode 0600 root:root read by a non-root account).
     """
 
     def __init__(self, root: Path) -> None:
@@ -45,6 +55,10 @@ class FakeHostView(HostView):
         self._stats: dict[str, dict[str, Any]] = (
             {str(key): value for key, value in stats.items()} if isinstance(stats, dict) else {}
         )
+        unreadable = manifest.get("unreadable", [])
+        self._unreadable = (
+            frozenset(str(path) for path in unreadable) if isinstance(unreadable, list) else ()
+        )
 
     def run(self, argv: Sequence[str]) -> CommandResult | None:
         record = self._commands.get(" ".join(argv))
@@ -59,10 +73,19 @@ class FakeHostView(HostView):
         )
 
     def read_file(self, path: str) -> str | None:
+        return self.read_file_checked(path).text
+
+    def read_file_checked(self, path: str) -> FileContents:
+        if path in self._unreadable:
+            return FileContents(text=None, problem="permission denied (recorded as unreadable)")
         try:
-            return (self._root / "files" / path.lstrip("/")).read_text(encoding="utf-8")
-        except OSError:
-            return None
+            return FileContents(
+                text=(self._root / "files" / path.lstrip("/")).read_text(encoding="utf-8")
+            )
+        except FileNotFoundError:
+            return FileContents(text=None, problem=NOT_PRESENT)
+        except OSError as exc:
+            return FileContents(text=None, problem=str(exc) or "unreadable")
 
     def stat(self, path: str) -> FileInfo | None:
         record = self._stats.get(path)

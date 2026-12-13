@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 _COMMAND_TIMEOUT_SECONDS = 15.0
 
+#: FileContents problem marker for a path that does not exist.
+NOT_PRESENT = "not present"
+
 
 @dataclass(frozen=True, slots=True)
 class CommandResult:
@@ -36,6 +39,18 @@ class FileInfo:
     gid: int
 
 
+@dataclass(frozen=True, slots=True)
+class FileContents:
+    """Outcome of a checked file read: the text, or why it is unavailable.
+
+    ``problem`` is :data:`NOT_PRESENT` when the path does not exist and a
+    short human reason (e.g. a ``PermissionError`` message) otherwise.
+    """
+
+    text: str | None
+    problem: str | None = None
+
+
 class HostView(ABC):
     """Read-only view of the host: commands, files and directory listings."""
 
@@ -46,6 +61,10 @@ class HostView(ABC):
     @abstractmethod
     def read_file(self, path: str) -> str | None:
         """Read a text file; ``None`` when missing or not readable."""
+
+    @abstractmethod
+    def read_file_checked(self, path: str) -> FileContents:
+        """Read a text file, distinguishing missing from unreadable."""
 
     @abstractmethod
     def stat(self, path: str) -> FileInfo | None:
@@ -68,9 +87,10 @@ class LiveHostView(HostView):
             completed = subprocess.run(
                 list(argv),
                 capture_output=True,
-                text=True,
                 timeout=_COMMAND_TIMEOUT_SECONDS,
                 check=False,
+                encoding="utf-8",
+                errors="replace",
             )
         except FileNotFoundError:
             # Absent binaries are expected (no rpm on Debian, no toolkit on
@@ -93,11 +113,19 @@ class LiveHostView(HostView):
         )
 
     def read_file(self, path: str) -> str | None:
+        return self.read_file_checked(path).text
+
+    def read_file_checked(self, path: str) -> FileContents:
         try:
-            return Path(path).read_text(encoding="utf-8")
+            return FileContents(text=Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return FileContents(text=None, problem=NOT_PRESENT)
+        except UnicodeDecodeError:
+            logger.debug("cannot decode %s as UTF-8", path)
+            return FileContents(text=None, problem="not valid UTF-8 text")
         except OSError as exc:
             logger.debug("cannot read %s: %s", path, exc)
-            return None
+            return FileContents(text=None, problem=str(exc) or "unreadable")
 
     def stat(self, path: str) -> FileInfo | None:
         try:

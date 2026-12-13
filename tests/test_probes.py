@@ -48,6 +48,35 @@ def test_read_file_round_trip(tmp_path: Path) -> None:
     assert LiveHostView().read_file(str(tmp_path / "missing.txt")) is None
 
 
+def test_read_file_non_utf8_is_unreadable_not_a_crash(tmp_path: Path) -> None:
+    target = tmp_path / "binary.conf"
+    target.write_bytes(b"\xff\xfe\x00bad")
+    view = LiveHostView()
+    assert view.read_file(str(target)) is None
+    contents = view.read_file_checked(str(target))
+    assert contents.text is None
+    assert contents.problem == "not valid UTF-8 text"
+
+
+def test_read_file_checked_distinguishes_missing_from_unreadable(tmp_path: Path) -> None:
+    view = LiveHostView()
+    missing = view.read_file_checked(str(tmp_path / "missing.txt"))
+    assert missing.text is None
+    assert missing.problem == "not present"
+    # reading a directory fails with an OSError, not "missing"
+    unreadable = view.read_file_checked(str(tmp_path))
+    assert unreadable.text is None
+    assert unreadable.problem is not None
+    assert unreadable.problem != "not present"
+
+
+def test_run_with_undecodable_output_does_not_raise() -> None:
+    result = LiveHostView().run(["sh", "-c", "printf 'a\\xffb'"])
+    assert result is not None
+    assert result.returncode == 0
+    assert result.stdout.startswith("a") and result.stdout.endswith("b")
+
+
 def test_stat_reports_mode_and_owner(tmp_path: Path) -> None:
     target = tmp_path / "socketish"
     target.write_text("", encoding="utf-8")
