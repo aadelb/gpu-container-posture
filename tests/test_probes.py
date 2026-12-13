@@ -35,6 +35,25 @@ def test_run_missing_binary_logs_at_debug_not_info(
     assert records[0].levelno == logging.DEBUG
 
 
+def test_every_probe_logs_at_debug(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # --verbose promises a debug log of every probe on stderr; each probe
+    # method must leave a DEBUG record identifying what it touched.
+    target = tmp_path / "note.txt"
+    target.write_text("contents", encoding="utf-8")
+    view = LiveHostView()
+    with caplog.at_level(logging.DEBUG, logger="gpu_posture.probes"):
+        view.run(["echo", "hello"])
+        view.read_file(str(target))
+        view.stat(str(target))
+        view.list_dir(str(tmp_path))
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("echo hello" in message for message in messages)
+    assert any(f"read {target}" in message for message in messages)
+    assert any(f"stat {target}" in message for message in messages)
+    assert any(f"list {tmp_path}" in message for message in messages)
+    assert all(record.levelno == logging.DEBUG for record in caplog.records)
+
+
 def test_run_captures_failure() -> None:
     result = LiveHostView().run(["false"])
     assert result is not None

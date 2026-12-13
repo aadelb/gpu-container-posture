@@ -105,6 +105,7 @@ class LiveHostView(HostView):
         except OSError as exc:
             logger.warning("command failed to start (%s): %s", " ".join(argv), exc)
             return None
+        logger.debug("probe: run %s (rc %d)", " ".join(argv), completed.returncode)
         return CommandResult(
             argv=tuple(argv),
             returncode=completed.returncode,
@@ -117,7 +118,7 @@ class LiveHostView(HostView):
 
     def read_file_checked(self, path: str) -> FileContents:
         try:
-            return FileContents(text=Path(path).read_text(encoding="utf-8"))
+            text = Path(path).read_text(encoding="utf-8")
         except FileNotFoundError:
             return FileContents(text=None, problem=NOT_PRESENT)
         except UnicodeDecodeError:
@@ -126,6 +127,8 @@ class LiveHostView(HostView):
         except OSError as exc:
             logger.debug("cannot read %s: %s", path, exc)
             return FileContents(text=None, problem=str(exc) or "unreadable")
+        logger.debug("probe: read %s (%d chars)", path, len(text))
+        return FileContents(text=text)
 
     def stat(self, path: str) -> FileInfo | None:
         try:
@@ -133,14 +136,17 @@ class LiveHostView(HostView):
         except OSError as exc:
             logger.debug("cannot stat %s: %s", path, exc)
             return None
+        logger.debug("probe: stat %s (uid %d, gid %d)", path, info.st_uid, info.st_gid)
         return FileInfo(mode=info.st_mode, uid=info.st_uid, gid=info.st_gid)
 
     def list_dir(self, path: str) -> list[str] | None:
         try:
-            return sorted(os.listdir(path))
+            entries = sorted(os.listdir(path))
         except OSError as exc:
             logger.debug("cannot list %s: %s", path, exc)
             return None
+        logger.debug("probe: list %s (%d entries)", path, len(entries))
+        return entries
 
     def current_user(self) -> str:
         try:
