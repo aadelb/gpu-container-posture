@@ -18,41 +18,62 @@ non-root account cannot read is reported as `unknown` rather than failing.
 
 **Toolkit version against bundled advisories** (`toolkit-version`)
 The installed `nvidia-container-toolkit` version is detected via
-`nvidia-ctk --version`, `nvidia-container-cli --version`, `dpkg-query` or
-`rpm -q` (whichever answers first) and compared with the bundled advisory list
-using `packaging.version` semantics. `gpu-posture advisories` lists the bundled
-data with its sources.
+`nvidia-ctk --version`, the `dpkg-query`/`rpm` package records for the
+`nvidia-container-toolkit` package, or `nvidia-container-cli --version` as a
+version-locked last resort (whichever answers first) and compared with the
+bundled advisory list using `packaging.version` semantics — pre-releases count
+(`1.17.8-rc.1` sorts below the `1.17.8` fix, and later-branch release
+candidates that were still affected are matched explicitly). `gpu-posture
+advisories` lists the bundled data with its sources.
 
 **Runtime configuration** (`toolkit-no-cgroups`, `toolkit-cuda-compat-libs`,
-`toolkit-ldconfig-path`, `cdi-specs`, `docker-default-runtime`)
+`toolkit-ldconfig-path`, `cdi-specs`, `docker-default-runtime`;
+`toolkit-config` reports an unreadable or unparseable config as `unknown`)
 `/etc/nvidia-container-runtime/config.toml` is reviewed for `no-cgroups = true`
 (device cgroup scoping disabled — every container that requests any device gets
 them all), `allow-cuda-compat-libs-from-container = true` (containers may mount
-CUDA compatibility libraries onto the host) and a non-stock `ldconfig` path (an
-attacker-controlled path influences host library loading). CDI spec files under
-`/etc/cdi` or `/var/run/cdi` are counted — CDI is the narrower, nameable device
-mode. `/etc/docker/daemon.json` is checked for a `default-runtime` of `nvidia`.
+CUDA compatibility libraries onto the host) and the `ldconfig` path: the
+toolkit resolves `@`-prefixed paths on the host rootfs and bare paths inside
+the container rootfs, so a value without a leading `@` (or a non-stock `@`
+path) lets a compromised container influence host library loading. CDI spec
+files under `/etc/cdi` or `/var/run/cdi` are counted — CDI is the narrower,
+nameable device mode. `/etc/docker/daemon.json` is checked for a
+`default-runtime` of `nvidia`.
 
 **Docker daemon exposure** (`docker-group-members`, `docker-socket-permissions`,
 `docker-tcp-listener`, `docker-userns-remap`, `docker-rootless`,
-`docker-no-new-privileges`)
-Members of the `docker` group (root-equivalent), mode/owner of
-`/var/run/docker.sock`, TCP listeners in `daemon.json` `hosts` without
-`tlsverify`, and the presence of user-namespace remapping, rootless mode and a
-`no-new-privileges` default.
+`docker-no-new-privileges`; `docker-daemon-json` reports an unreadable or
+unparseable daemon.json as `unknown` rather than guessing)
+Members of the `docker` group (root-equivalent), the mode, owner and group of
+`/var/run/docker.sock` (the group name is resolved via `getent`), TCP listeners
+in `daemon.json` `hosts` (any letter case of the scheme, or bare `host:port`
+entries) without `tlsverify`, and the presence of user-namespace remapping,
+rootless mode and a `no-new-privileges` default.
 
-**Running containers** (`container-*`; needs Docker API access — root or the
-docker group, otherwise reported `unknown`)
-For each running container, via `docker ps -q` + `docker inspect`: `--privileged`,
-host PID/IPC/network namespaces, a bind-mounted `docker.sock`, mounts of host
-`/` or `/etc`, `CapAdd: SYS_ADMIN`, `NVIDIA_VISIBLE_DEVICES=all`, unpinned
-images (a floating tag such as `latest`, or no digest), and running as root.
+**Running containers** (`container-*`; `containers-readable` and
+`containers-running` report access problems or an empty host — needs Docker API
+access, root or the docker group, otherwise reported `unknown`)
+For each running container, via `docker ps -q` + `docker inspect`:
+`--privileged`, host PID/IPC/network namespaces, a bind-mounted `docker.sock`,
+mounts of whole sensitive host directories (`/`, `/etc`, `/proc`, `/sys`,
+`/dev`, `/run`; individual file mounts such as `/etc/localtime` are the
+recommended narrow form), `CapAdd: SYS_ADMIN` (with or without the `CAP_`
+prefix, or `ALL`), requests for every GPU — `--gpus all` via
+`HostConfig.DeviceRequests`, the CDI device `nvidia.com/gpu=all`, or an
+*effective* `NVIDIA_VISIBLE_DEVICES=all` (image-baked values are only counted
+when the container actually runs under the NVIDIA runtime) — unpinned images
+(a floating tag such as `latest`, or no digest), and running as root (including
+`--user 0:1000`-style specs).
 
 **GPU host** (`gpu-driver`, `gpu-persistence-mode`, `gpu-mig-mode`,
 `gpu-process-isolation`)
-Driver version from `nvidia-smi` (reported only), persistence mode, MIG
-partitioning, and whether compute processes owned by *other* users are visible
-on the GPU (a signal that tenants share device memory).
+Driver version from `nvidia-smi` (reported only), persistence mode and MIG
+partitioning (driver values `N/A`, `[N/A]` and `[Not Supported]` are treated as
+not reported, not as enabled or disabled), and GPU sharing by account:
+compute processes from two or more distinct non-root accounts fail, a single
+account passes no matter who runs the audit, hidden owners (hidepid) report
+`unknown`, and root-only workloads pass with an explicit note that
+per-workload attribution is impossible.
 
 Every finding carries a severity (`high` / `medium` / `low` / `info`), a status
 (`pass` / `fail` / `unknown`), evidence and a remediation. `--fail-on
@@ -75,13 +96,15 @@ Requires Python 3.11+ and Linux. Dependencies: `rich`, `PyYAML`, `packaging`.
 $ gpu-posture check                    # table for humans
 $ gpu-posture check --format json      # JSON for automation
 $ gpu-posture check --fail-on medium   # exit 1 on medium and above
+$ gpu-posture check --verbose          # debug-log every probe to stderr
 $ gpu-posture advisories               # list the bundled advisory data
 ```
 
 The block below is the real output of the checker run over the bundled
 weak-host example (`tests/fixtures/weak_host`, a recorded probe set: toolkit
 1.15.1, world-writable socket, TCP daemon without TLS, a privileged trainer
-container). Reproduce it from a checkout with:
+container, GPU workloads from two tenant accounts). Reproduce it from a
+checkout with:
 
 ```console
 $ COLUMNS=100 python -c "
@@ -103,11 +126,13 @@ gpu-posture: GPU container host posture
                                                       /var/run/docker.sock)
                                                       remediation: do not bind-mount docker.sock
                                                       into containers; it is root-equivalent
-  container-host-etc-mounts       high       fail     1 of 2 running container(s) mount host root
-                                                      or /etc
+  container-host-etc-mounts       high       fail     1 of 2 running container(s) mount sensitive
+                                                      host directories
                                                       gpu-trainer (/etc -> /host-etc)
                                                       remediation: bind-mount only the specific
-                                                      files a container needs, never / or /etc
+                                                      files a container needs, never whole
+                                                      directories such as /, /etc, /proc, /sys,
+                                                      /dev or /run
   container-host-namespaces       high       fail     2 of 2 running container(s) share host
                                                       namespaces
                                                       gpu-trainer (host PID namespace); notebook
@@ -125,9 +150,9 @@ gpu-posture: GPU container host posture
   container-sysadmin-capability   high       fail     1 of 2 running container(s) add the
                                                       SYS_ADMIN capability
                                                       gpu-trainer (CapAdd includes SYS_ADMIN)
-                                                      remediation: remove SYS_ADMIN from CapAdd;
-                                                      it enables mount, namespace and ptrace
-                                                      operations
+                                                      remediation: remove SYS_ADMIN (and ALL) from
+                                                      CapAdd; SYS_ADMIN enables mount, namespace
+                                                      and ptrace operations
   docker-socket-permissions       high       fail     /var/run/docker.sock is world-accessible
                                                       mode 0666 (world bits set); any local
                                                       account can drive the Docker API
@@ -152,18 +177,20 @@ gpu-posture: GPU container host posture
                                                       1.17.4); CVE-2025-23266 (Container escape
                                                       via control of the hook execution
                                                       environment; fixed in 1.17.8, affected <
-                                                      1.17.8)
+                                                      1.17.8, and the 1.18.0-rc.1 pre-release)
+                                                      [version 1.15.1 via nvidia-ctk --version]
                                                       remediation: upgrade
                                                       nvidia-container-toolkit to 1.17.8 or later
                                                       and restart the running GPU containers so
                                                       they pick up the fixed binaries
   container-all-gpus              medium     fail     1 of 2 running container(s) request every
-                                                      GPU (NVIDIA_VISIBLE_DEVICES=all)
+                                                      GPU (--gpus all, CDI all, or
+                                                      NVIDIA_VISIBLE_DEVICES=all)
                                                       gpu-trainer (NVIDIA_VISIBLE_DEVICES=all on
                                                       image nvidia/cuda:12.4.1-base-ubuntu22.04)
-                                                      remediation: pin NVIDIA_VISIBLE_DEVICES to
-                                                      the devices the workload needs, or use CDI
-                                                      device names
+                                                      remediation: pin the devices the workload
+                                                      needs: --gpus with a device list, CDI device
+                                                      names, or a pinned NVIDIA_VISIBLE_DEVICES
   container-root-user             medium     fail     1 of 2 running container(s) run as root
                                                       gpu-trainer (User '' resolves to uid 0)
                                                       remediation: set a non-root User in the
@@ -185,10 +212,11 @@ gpu-posture: GPU container host posture
                                                       remediation: remove routine accounts from
                                                       the docker group and drive Docker through a
                                                       restricted proxy where possible
-  gpu-process-isolation           medium     fail     GPU processes owned by other users are
-                                                      visible: alice
+  gpu-process-isolation           medium     fail     GPU compute processes from multiple accounts
+                                                      are visible: alice, bob
                                                       pid 4242 (python) as alice; pid 5100
-                                                      (/usr/bin/dcgm) as root
+                                                      (/usr/bin/dcgm) as root; pid 6200
+                                                      (/usr/bin/tritonserver) as bob
                                                       remediation: GPU memory is shared per
                                                       device; co-tenants can interact with other
                                                       workloads' contexts — separate tenants per
@@ -208,7 +236,8 @@ gpu-posture: GPU container host posture
                                                       requests any device, ignoring the device
                                                       cgroup scope
                                                       remediation: set no-cgroups = false under
-                                                      so device isolation is enforced
+                                                      [nvidia-container-cli] so device isolation
+                                                      is enforced
   container-image-pinning         low        fail     2 of 2 running container(s) run from
                                                       unpinned images
                                                       gpu-trainer (image
@@ -251,13 +280,13 @@ gpu-posture: GPU container host posture
                                                       remediation: enable persistence mode
                                                       (nvidia-smi -pm 1) or run
                                                       nvidia-persistenced
-  toolkit-ldconfig-path           low        fail     ldconfig points at a non-default path;
-                                                      verify it is host-controlled
-                                                      ldconfig = '/tmp/host-ldconfig'
-                                                      remediation: confirm the path is a host
-                                                      rootfs binary (a leading @ means: resolve
-                                                      inside the container rootfs); writable or
-                                                      container-supplied paths let a compromised
+  toolkit-ldconfig-path           low        fail     ldconfig resolves inside the container
+                                                      rootfs
+                                                      ldconfig = '/tmp/host-ldconfig' (no leading
+                                                      @)
+                                                      remediation: prefix the path with @ so the
+                                                      host's ldconfig binary is used; a
+                                                      container-relative path lets a compromised
                                                       container influence host library loading
   cdi-specs                       info       pass     no CDI specs found under /etc/cdi or
                                                       /var/run/cdi
@@ -289,8 +318,11 @@ consumption from CI or a config-management pipeline.
   each advisory; version comparison uses `packaging.version`.
 - **Severity vs status.** A finding's severity says how much it matters; its
   status says what was observed. `unknown` findings (checks that need root or
-  docker-group access) never influence the exit code — the tool reports rather
-  than fails when it cannot read something.
+  docker-group access, or configuration that exists but cannot be read) never
+  influence the exit code — the tool reports rather than fails when it cannot
+  read something. The fallback ids `toolkit-config`, `docker-daemon-json`,
+  `containers-readable` and `containers-running` exist precisely to say "this
+  check did not run" instead of silently passing.
 - **Fail policy.** `--fail-on` maps to the lowest severity that should trip a
   non-zero exit (default `high`).
 - **Diagnostics via `logging`** to stderr; the report itself is the only thing
@@ -309,6 +341,15 @@ consumption from CI or a config-management pipeline.
 - Container checks are point-in-time over `docker ps`; stopped containers,
   images on disk, compose/Kubernetes manifests and CI pipelines are not
   inspected.
+- Only whole-directory host mounts (`/`, `/etc`, `/proc`, `/sys`, `/dev`,
+  `/run`) are flagged; individual file mounts such as `/etc/localtime` are
+  accepted, matching the remediation's own advice. A container's GPU wiring is
+  judged from `docker inspect` plus the daemon's `default-runtime`; an
+  `NVIDIA_VISIBLE_DEVICES=all` baked into an image is inert (and unflagged)
+  unless something actually routes the container through the NVIDIA hooks.
+- GPU process isolation counts *accounts*, not containers: workloads that all
+  run as root share a device indistinguishably, which the finding says in its
+  text rather than pretending to attribute.
 - Root or docker-group membership is required for the container and some
   daemon checks; without it those findings are `unknown`, not `pass`.
 - The tool is strictly read-only and offers no remediation automation.
