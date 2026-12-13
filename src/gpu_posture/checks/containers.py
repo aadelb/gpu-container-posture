@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # recommended narrow form and are not flagged.
 _SENSITIVE_MOUNT_SOURCES = frozenset({"/", "/etc", "/run", "/var/run", "/proc", "/sys", "/dev"})
 
+# CDI device name that hands a container every GPU on the host.
+_CDI_ALL_DEVICE = "nvidia.com/gpu=all"
+
 
 @dataclass(frozen=True, slots=True)
 class ContainerFacts:
@@ -35,11 +38,12 @@ class ContainerFacts:
     env: tuple[str, ...]
     runtime: str = ""
     device_request_counts: tuple[int | None, ...] = ()
+    device_request_ids: tuple[tuple[str, ...], ...] = ()
     cdi_devices: tuple[str, ...] = ()
     # Whether the container actually reaches the NVIDIA runtime/hooks (an
-    # explicit runtime, any --gpus device request, a CDI device, or an
-    # nvidia daemon default-runtime). Image-baked NVIDIA_* env alone does
-    # nothing without this wiring.
+    # explicit runtime, any --gpus device request, a CDI device, or an nvidia
+    # daemon default-runtime the container did not override with --runtime).
+    # Image-baked NVIDIA_* env alone does nothing without this wiring.
     nvidia_wired: bool = False
 
 
@@ -146,20 +150,20 @@ def _extract_facts(
     device_request_counts = tuple(
         r.get("Count") if isinstance(r.get("Count"), int) else None for r in requests
     )
-    cdi_devices: list[str] = []
-    for request in requests:
-        devices_value = request.get("DeviceIDs")
-        if isinstance(devices_value, list):
-            cdi_devices.extend(str(device) for device in devices_value)
-    device_ids_value = host_config.get("DeviceIDs")
-    if isinstance(device_ids_value, list):
-        cdi_devices.extend(str(device) for device in device_ids_value)
+    device_request_ids = tuple(_device_ids_of(request) for request in requests)
+    host_cdi_value = host_config.get("DeviceIDs")
+    cdi_devices = (
+        tuple(str(device) for device in host_cdi_value) if isinstance(host_cdi_value, list) else ()
+    )
     runtime = str(host_config.get("Runtime") or "")
+    # A daemon-level nvidia default-runtime only routes through the NVIDIA
+    # hooks containers that did not pick a runtime of their own; an explicit
+    # --runtime runc stays plain runc.
     nvidia_wired = (
         "nvidia" in runtime
         or bool(device_request_counts)
         or bool(cdi_devices)
-        or nvidia_default_runtime
+        or (nvidia_default_runtime and not runtime)
     )
     return ContainerFacts(
         name=str(obj.get("Name") or fallback_id).lstrip("/"),
@@ -174,9 +178,17 @@ def _extract_facts(
         env=env,
         runtime=runtime,
         device_request_counts=device_request_counts,
-        cdi_devices=tuple(cdi_devices),
+        device_request_ids=device_request_ids,
+        cdi_devices=cdi_devices,
         nvidia_wired=nvidia_wired,
     )
+
+
+def _device_ids_of(request: dict[str, Any]) -> tuple[str, ...]:
+    value = request.get("DeviceIDs")
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(device) for device in value)
 
 
 def _dict_of(obj: dict[str, Any], key: str) -> dict[str, Any]:
@@ -266,9 +278,28 @@ def _effective_env(facts: ContainerFacts, key: str) -> str | None:
 def _all_gpus_detail(facts: ContainerFacts) -> str | None:
     if any(count == -1 for count in facts.device_request_counts):
         return "requests every GPU (--gpus all; DeviceRequests count -1)"
-    if "nvidia.com/gpu=all" in facts.cdi_devices:
-        return 'requests every GPU (CDI device "nvidia.com/gpu=all")'
-    if _effective_env(facts, "NVIDIA_VISIBLE_DEVICES") == "all" and facts.nvidia_wired:
+    if (
+        any(_CDI_ALL_DEVICE in ids for ids in facts.device_request_ids)
+        or _CDI_ALL_DEVICE in facts.cdi_devices
+    ):
+        return f'requests every GPU (CDI device "{_CDI_ALL_DEVICE}")'
+    if any("all" in ids for ids in facts.device_request_ids):
+        return "requests every GPU (--gpus 'device=all' in DeviceRequests)"
+    # An explicit device pin (--gpus with a device list or a count, or CDI
+    # device names) makes the engine derive NVIDIA_VISIBLE_DEVICES from the
+    # request when the container starts, so an image-baked "all" never takes
+    # effect: the remediation's own pinned forms must not be flagged.
+    pinned = any(
+        device_ids or (count is not None and count >= 1)
+        for count, device_ids in zip(
+            facts.device_request_counts, facts.device_request_ids, strict=True
+        )
+    ) or any(device != _CDI_ALL_DEVICE for device in facts.cdi_devices)
+    if (
+        _effective_env(facts, "NVIDIA_VISIBLE_DEVICES") == "all"
+        and facts.nvidia_wired
+        and not pinned
+    ):
         return f"NVIDIA_VISIBLE_DEVICES=all on image {facts.image}"
     return None
 

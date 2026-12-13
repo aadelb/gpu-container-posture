@@ -240,25 +240,124 @@ def test_all_gpus_via_cdi_device_flagged(tmp_path: Path) -> None:
     assert "nvidia.com/gpu=all" in finding.evidence
 
 
-def test_pinned_gpus_override_image_baked_all_env(tmp_path: Path) -> None:
-    # --gpus '"device=0"' appends NVIDIA_VISIBLE_DEVICES=0 after the image's
-    # baked NVIDIA_VISIBLE_DEVICES=all; the effective (last) value wins.
+def test_gpus_device_list_on_baked_all_image_not_flagged(tmp_path: Path) -> None:
+    # Official nvidia/cuda images bake NVIDIA_VISIBLE_DEVICES=all into
+    # Config.Env; docker run --gpus '"device=0"' records the pin in
+    # HostConfig.DeviceRequests and does NOT append NVIDIA_VISIBLE_DEVICES=0
+    # to Config.Env. The request pins the devices, so the baked "all" never
+    # takes effect and the container must not be flagged.
     host = _container_host(
         tmp_path,
-        "gpus-pinned",
+        "gpus-device-list",
         {
             "Name": "/trainer",
             "Config": {
                 "Image": "nvidia/cuda:12.4.1-base-ubuntu22.04",
                 "User": "1000",
-                "Env": ["NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_VISIBLE_DEVICES=0"],
+                "Env": ["NVIDIA_VISIBLE_DEVICES=all"],
             },
             "HostConfig": {
                 "Privileged": False,
-                "DeviceRequests": [{"Driver": "", "Count": 1, "DeviceIDs": ["0"]}],
+                "DeviceRequests": [{"Driver": "", "Count": 0, "DeviceIDs": ["0"]}],
             },
             "Mounts": [],
         },
+    )
+    assert by_id(host)["container-all-gpus"].status is Status.PASS
+
+
+def test_gpus_count_pin_on_baked_all_image_not_flagged(tmp_path: Path) -> None:
+    # docker run --gpus 1: Count 1 with no DeviceIDs; the engine picks and
+    # pins one GPU, again without touching Config.Env.
+    host = _container_host(
+        tmp_path,
+        "gpus-count",
+        {
+            "Name": "/trainer",
+            "Config": {
+                "Image": "nvidia/cuda:12.4.1-base-ubuntu22.04",
+                "User": "1000",
+                "Env": ["NVIDIA_VISIBLE_DEVICES=all"],
+            },
+            "HostConfig": {
+                "Privileged": False,
+                "DeviceRequests": [{"Driver": "", "Count": 1}],
+            },
+            "Mounts": [],
+        },
+    )
+    assert by_id(host)["container-all-gpus"].status is Status.PASS
+
+
+def test_cdi_pin_on_baked_all_image_not_flagged(tmp_path: Path) -> None:
+    # docker run --device nvidia.com/gpu=0 (CDI): the pin lands in
+    # HostConfig.DeviceIDs and no NVIDIA_VISIBLE_DEVICES is appended.
+    host = _container_host(
+        tmp_path,
+        "cdi-pin",
+        {
+            "Name": "/trainer",
+            "Config": {
+                "Image": "nvidia/cuda:12.4.1-base-ubuntu22.04",
+                "User": "1000",
+                "Env": ["NVIDIA_VISIBLE_DEVICES=all"],
+            },
+            "HostConfig": {"Privileged": False, "DeviceIDs": ["nvidia.com/gpu=0"]},
+            "Mounts": [],
+        },
+    )
+    assert by_id(host)["container-all-gpus"].status is Status.PASS
+
+
+def test_gpus_device_all_flagged(tmp_path: Path) -> None:
+    # docker run --gpus '"device=all"': DeviceRequests with Count 0 and
+    # DeviceIDs ["all"] — every GPU, on an image without baked env.
+    host = _container_host(
+        tmp_path,
+        "gpus-device-all",
+        {
+            "Name": "/trainer",
+            "Config": {"Image": "pytorch/pytorch:2.3", "User": "1000"},
+            "HostConfig": {
+                "Privileged": False,
+                "DeviceRequests": [{"Driver": "", "Count": 0, "DeviceIDs": ["all"]}],
+            },
+            "Mounts": [],
+        },
+    )
+    finding = by_id(host)["container-all-gpus"]
+    assert finding.status is Status.FAIL
+    assert "device=all" in finding.evidence
+
+
+def test_explicit_runc_runtime_beats_nvidia_default_runtime(tmp_path: Path) -> None:
+    # --runtime runc on a daemon whose default-runtime is nvidia: the
+    # container does not run through the NVIDIA hooks, so an image-baked
+    # NVIDIA_VISIBLE_DEVICES=all stays inert.
+    case_dir = tmp_path / "explicit-runc"
+    case_dir.mkdir()
+    docker_dir = case_dir / "files" / "etc" / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "daemon.json").write_text('{"default-runtime": "nvidia"}', encoding="utf-8")
+    host = FakeHostView(
+        write_host(
+            case_dir,
+            commands={
+                "docker ps -q": {"returncode": 0, "stdout": "abc123\n", "stderr": ""},
+                "docker inspect abc123": _inspect_command(
+                    {
+                        "Name": "/plain",
+                        "Config": {
+                            "Image": "nvidia/cuda:12.4.1-base-ubuntu22.04",
+                            "User": "1000",
+                            "Env": ["NVIDIA_VISIBLE_DEVICES=all"],
+                        },
+                        "HostConfig": {"Privileged": False, "Runtime": "runc"},
+                        "Mounts": [],
+                    }
+                ),
+            },
+        )
     )
     assert by_id(host)["container-all-gpus"].status is Status.PASS
 
