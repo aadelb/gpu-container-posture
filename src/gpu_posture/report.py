@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from gpu_posture import __version__
@@ -48,11 +49,15 @@ def build_findings_table(findings: Sequence[Finding]) -> Table:
             detail += f"\n{finding.evidence}"
         if finding.remediation:
             detail += f"\nremediation: {finding.remediation}"
+        # Summaries, evidence and remediations quote host-derived strings
+        # (container names, env, tool output); escape them so square brackets
+        # render literally instead of being parsed as rich tags (or raising
+        # MarkupError on a stray [/]).
         table.add_row(
             finding.check_id,
             f"[{_SEVERITY_STYLES[finding.severity]}]{finding.severity.label()}[/]",
             f"[{_STATUS_STYLES[finding.status]}]{finding.status.value!s}[/]",
-            detail,
+            escape(detail),
         )
     return table
 

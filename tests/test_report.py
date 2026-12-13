@@ -62,14 +62,39 @@ def test_render_table_contains_rows_and_verdict() -> None:
     assert "exit 1" in text
 
 
-def test_table_sorted_by_severity() -> None:
+def test_table_sorted_by_severity_then_check_id() -> None:
     findings = [
-        _finding(Severity.LOW, Status.PASS),
-        _finding(Severity.HIGH, Status.FAIL),
-        _finding(Severity.MEDIUM, Status.FAIL),
+        Finding("z-medium", Severity.MEDIUM, Status.FAIL, "summary"),
+        Finding("a-low", Severity.LOW, Status.PASS, "summary"),
+        Finding("b-medium", Severity.MEDIUM, Status.FAIL, "summary"),
+        Finding("a-high", Severity.HIGH, Status.FAIL, "summary"),
     ]
     rows = list(report.build_findings_table(findings).columns[0].cells)
-    assert rows == ["sample-check", "sample-check", "sample-check"]  # stability check only
+    assert rows == ["a-high", "b-medium", "z-medium", "a-low"]
+
+
+def test_rich_markup_in_findings_renders_literally() -> None:
+    # Host-derived strings quote tool output and container env; square
+    # brackets must render as text, never as rich tags, and a stray [/]
+    # must not abort the whole scan with MarkupError.
+    findings = [
+        Finding(
+            "markup-check",
+            Severity.HIGH,
+            Status.FAIL,
+            "no-cgroups = false under [nvidia-container-cli]",
+            evidence="[/] and [bold] must not be parsed",
+            remediation="see [version 1.15.1 via nvidia-ctk --version]",
+        )
+    ]
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=120, force_terminal=False, legacy_windows=False)
+    report.render_table(console, findings, "high")
+    text = buffer.getvalue()
+    assert "[nvidia-container-cli]" in text
+    assert "[/]" in text
+    assert "[bold]" in text
+    assert "[version 1.15.1 via nvidia-ctk --version]" in text
 
 
 def test_advisories_table_lists_entries() -> None:
