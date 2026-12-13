@@ -73,7 +73,9 @@ class LiveHostView(HostView):
                 check=False,
             )
         except FileNotFoundError:
-            logger.info("command not found: %s", argv[0])
+            # Absent binaries are expected (no rpm on Debian, no toolkit on
+            # GPU-less hosts); keep them out of the default INFO log.
+            logger.debug("command not found: %s", argv[0])
             return None
         except subprocess.TimeoutExpired:
             logger.warning(

@@ -48,6 +48,7 @@ def detect_toolkit_version(view: HostView) -> tuple[Version | None, str]:
         if version is not None:
             logger.debug("toolkit version %s detected via %s", version, source)
             return version, source
+        logger.debug("%s answered but no version was parsed from %r", source, result.stdout)
     return None, ""
 
 
@@ -63,7 +64,9 @@ def run_checks(view: HostView, advisories: list[Advisory] | None = None) -> list
                 summary="NVIDIA Container Toolkit version could not be determined",
                 evidence=_NOT_DETECTED,
                 remediation=(
-                    "confirm the toolkit is installed, or run with root for package queries"
+                    "confirm the toolkit is installed: nvidia-ctk or "
+                    "nvidia-container-cli on PATH, or an nvidia-container-toolkit "
+                    "package known to dpkg or rpm"
                 ),
             )
         ]
@@ -71,7 +74,19 @@ def run_checks(view: HostView, advisories: list[Advisory] | None = None) -> list
 
 
 def _evaluate(version: Version, source: str, advisories: list[Advisory]) -> Finding:
-    affected = [a for a in advisories if a.component == COMPONENT and version < a.fixed_version]
+    component = [a for a in advisories if a.component == COMPONENT]
+    if not component:
+        return Finding(
+            check_id="toolkit-version",
+            severity=Severity.LOW,
+            status=Status.UNKNOWN,
+            summary=(
+                f"{COMPONENT} {version} detected, but no advisories are loaded "
+                "to compare it against"
+            ),
+            evidence=f"version {version} via {source}; no advisories loaded",
+        )
+    affected = [a for a in component if version < a.fixed_version]
     if affected:
         detail = "; ".join(
             f"{a.advisory_id} ({a.title}; fixed in {a.fixed_version}, affected {a.affected})"
@@ -88,11 +103,11 @@ def _evaluate(version: Version, source: str, advisories: list[Advisory]) -> Find
             ),
             evidence=f"{detail} [version {version} via {source}]",
             remediation=(
-                f"upgrade {COMPONENT} to {newest_fix} or later, then restart the "
-                "container runtime so every hook picks up the new binaries"
+                f"upgrade {COMPONENT} to {newest_fix} or later and restart the "
+                "running GPU containers so they pick up the fixed binaries"
             ),
         )
-    newest_fix = max((a.fixed_version for a in advisories), default=version)
+    newest_fix = max(a.fixed_version for a in component)
     return Finding(
         check_id="toolkit-version",
         severity=Severity.HIGH,

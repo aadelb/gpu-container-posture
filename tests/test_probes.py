@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+
+import pytest
 
 from gpu_posture.probes import LiveHostView
 
@@ -18,6 +21,18 @@ def test_run_captures_output() -> None:
 
 def test_run_missing_binary_returns_none() -> None:
     assert LiveHostView().run(["gpu-posture-no-such-binary"]) is None
+
+
+def test_run_missing_binary_logs_at_debug_not_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Absent binaries are routine (no rpm on Debian, no toolkit installed);
+    # they must not pollute the default INFO-level log.
+    with caplog.at_level(logging.DEBUG, logger="gpu_posture.probes"):
+        LiveHostView().run(["gpu-posture-no-such-binary"])
+    records = [r for r in caplog.records if "command not found" in r.getMessage()]
+    assert records
+    assert records[0].levelno == logging.DEBUG
 
 
 def test_run_captures_failure() -> None:

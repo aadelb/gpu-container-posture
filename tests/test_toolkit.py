@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+
+import pytest
 
 from gpu_posture.checks import toolkit
 from gpu_posture.models import Severity, Status
@@ -75,3 +78,66 @@ def test_version_between_two_fixes_reports_only_relevant(tmp_path: Path) -> None
     assert "fixed in 1.17.4" in finding.evidence
     assert "fixed in 1.17.8" in finding.evidence
     assert "2 bundled advisories" in finding.summary
+
+
+def test_unknown_remediation_does_not_suggest_root(tmp_path: Path) -> None:
+    # dpkg/rpm queries never need root, so the remediation must not ask for it.
+    host = FakeHostView(write_host(tmp_path))
+    (finding,) = toolkit.run_checks(host)
+    assert finding.status is Status.UNKNOWN
+    assert "root" not in finding.remediation
+    assert "nvidia-ctk" in finding.remediation
+    assert "dpkg" in finding.remediation
+
+
+def test_no_advisories_loaded_is_unknown_not_misleading_pass(tmp_path: Path) -> None:
+    host = FakeHostView(
+        write_host(
+            tmp_path,
+            commands={
+                "nvidia-ctk --version": {
+                    "returncode": 0,
+                    "stdout": "NVIDIA Container Toolkit CLI version 1.17.8\n",
+                    "stderr": "",
+                }
+            },
+        )
+    )
+    (finding,) = toolkit.run_checks(host, advisories=[])
+    assert finding.status is Status.UNKNOWN
+    assert finding.severity is Severity.LOW
+    assert "no advisories" in finding.evidence
+    assert "newest bundled fix" not in finding.evidence
+
+
+def test_remediation_restarts_running_containers_not_the_whole_runtime(
+    weak_host: FakeHostView,
+) -> None:
+    # A toolkit upgrade needs no dockerd restart: new containers pick the new
+    # binaries up per start, only running containers keep the old libraries.
+    (finding,) = toolkit.run_checks(weak_host)
+    assert finding.status is Status.FAIL
+    assert "running GPU containers" in finding.remediation
+    assert "restart the container runtime" not in finding.remediation
+
+
+def test_unparseable_probe_output_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    host = FakeHostView(
+        write_host(
+            tmp_path,
+            commands={
+                "nvidia-ctk --version": {
+                    "returncode": 0,
+                    "stdout": "cli built from source, version unknown\n",
+                    "stderr": "",
+                }
+            },
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger="gpu_posture.checks.toolkit"):
+        version, source = toolkit.detect_toolkit_version(host)
+    assert version is None
+    assert source == ""
+    assert any("cli built from source" in record.getMessage() for record in caplog.records)
