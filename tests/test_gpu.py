@@ -78,3 +78,126 @@ def test_mig_not_applicable_is_informational(tmp_path: Path) -> None:
     mig = findings["gpu-mig-mode"]
     assert mig.status is Status.PASS
     assert mig.severity is Severity.INFO
+
+
+def _gpu_host(
+    tmp_path: Path, subdir: str, mig: str, persistence: str, apps: str, ps_owner: str | None
+) -> FakeHostView:
+    case_dir = tmp_path / subdir
+    case_dir.mkdir()
+    commands: dict = {
+        "nvidia-smi --query-gpu=driver_version --format=csv,noheader": {
+            "returncode": 0,
+            "stdout": "535.104.05\n",
+            "stderr": "",
+        },
+        "nvidia-smi --query-gpu=persistence_mode --format=csv,noheader": {
+            "returncode": 0,
+            "stdout": persistence,
+            "stderr": "",
+        },
+        "nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader": {
+            "returncode": 0,
+            "stdout": mig,
+            "stderr": "",
+        },
+        "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader": {
+            "returncode": 0,
+            "stdout": apps,
+            "stderr": "",
+        },
+    }
+    if ps_owner is not None:
+        commands["ps -o user= -p 4242"] = {"returncode": 0, "stdout": ps_owner, "stderr": ""}
+    return FakeHostView(write_host(case_dir, commands=commands))
+
+
+def test_mig_bracketed_na_is_not_disabled(tmp_path: Path) -> None:
+    # Real nvidia-smi prints "[N/A]" (brackets included) on GPUs without
+    # MIG support; that must be "not reported", not "disabled" (a FAIL).
+    for index, value in enumerate(("[N/A]\n", "[Not Supported]\n")):
+        host = _gpu_host(tmp_path, f"mig-na-{index}", value, "Enabled\n", "", None)
+        mig = by_id(host)["gpu-mig-mode"]
+        assert mig.status is Status.PASS, value
+        assert mig.severity is Severity.INFO
+        assert "not reported" in mig.summary
+
+
+def test_persistence_bracketed_na_is_not_reported_as_enabled(tmp_path: Path) -> None:
+    host = _gpu_host(tmp_path, "persist-na", "Disabled\n", "[N/A]\n", "", None)
+    finding = by_id(host)["gpu-persistence-mode"]
+    assert finding.status is Status.PASS
+    assert finding.severity is Severity.INFO
+    assert "not reported" in finding.summary
+
+
+def test_mixed_mig_disabled_and_na_counts_disabled(tmp_path: Path) -> None:
+    host = _gpu_host(tmp_path, "mig-mixed", "Disabled\n[N/A]\n", "Enabled\n", "", None)
+    finding = by_id(host)["gpu-mig-mode"]
+    assert finding.status is Status.FAIL
+    assert "1 of 2" in finding.summary
+
+
+def test_single_tenant_processes_pass_regardless_of_auditor(tmp_path: Path) -> None:
+    # The only GPU workload is alice; the auditor (tester) is someone else.
+    # A single tenant per device is not a sharing finding.
+    host = _gpu_host(tmp_path, "single", "Enabled\n", "Enabled\n", "4242, python\n", "alice")
+    finding = by_id(host)["gpu-process-isolation"]
+    assert finding.status is Status.PASS
+    assert finding.severity is Severity.INFO
+
+
+def test_processes_of_two_accounts_fail(tmp_path: Path) -> None:
+    case_dir = tmp_path / "multi"
+    case_dir.mkdir()
+    host = FakeHostView(
+        write_host(
+            case_dir,
+            commands={
+                "nvidia-smi --query-gpu=driver_version --format=csv,noheader": {
+                    "returncode": 0,
+                    "stdout": "535.104.05\n",
+                    "stderr": "",
+                },
+                "nvidia-smi --query-gpu=persistence_mode --format=csv,noheader": {
+                    "returncode": 0,
+                    "stdout": "Enabled\n",
+                    "stderr": "",
+                },
+                "nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader": {
+                    "returncode": 0,
+                    "stdout": "Enabled\n",
+                    "stderr": "",
+                },
+                "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader": {
+                    "returncode": 0,
+                    "stdout": "4242, python\n6200, triton\n",
+                    "stderr": "",
+                },
+                "ps -o user= -p 4242": {"returncode": 0, "stdout": "alice\n", "stderr": ""},
+                "ps -o user= -p 6200": {"returncode": 0, "stdout": "bob\n", "stderr": ""},
+            },
+        )
+    )
+    finding = by_id(host)["gpu-process-isolation"]
+    assert finding.status is Status.FAIL
+    assert finding.severity is Severity.MEDIUM
+    assert "alice" in finding.summary and "bob" in finding.summary
+
+
+def test_hidden_process_owner_reports_unknown(tmp_path: Path) -> None:
+    # hidepid(2) hides other users' processes: ps cannot attribute the pid,
+    # and a silent PASS would overstate isolation.
+    host = _gpu_host(tmp_path, "hidden", "Enabled\n", "Enabled\n", "4242, python\n", None)
+    finding = by_id(host)["gpu-process-isolation"]
+    assert finding.status is Status.UNKNOWN
+    assert finding.severity is Severity.LOW
+    assert "hidepid" in finding.evidence
+
+
+def test_root_only_processes_report_attribution_limit(tmp_path: Path) -> None:
+    host = _gpu_host(tmp_path, "rootonly", "Enabled\n", "Enabled\n", "4242, dcgm\n", "root")
+    finding = by_id(host)["gpu-process-isolation"]
+    assert finding.status is Status.PASS
+    assert "root" in finding.summary
+    assert "attribution" in finding.summary

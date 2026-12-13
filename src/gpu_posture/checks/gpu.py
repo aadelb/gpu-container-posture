@@ -9,6 +9,10 @@ from gpu_posture.probes import HostView
 
 logger = logging.getLogger(__name__)
 
+# nvidia-smi prints unsupported fields as "N/A", "[N/A]" or "[Not Supported]"
+# (brackets included) depending on driver version and field.
+_NOT_REPORTED_VALUES = frozenset({"n/a", "na", "not applicable", "not supported"})
+
 
 def run_checks(view: HostView) -> list[Finding]:
     driver_values = _query_gpu(view, "driver_version")
@@ -43,6 +47,11 @@ def _query_gpu(view: HostView, field: str) -> list[str] | None:
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
+def _normalize(value: str) -> str:
+    """Lower-case and strip the brackets nvidia-smi wraps around N/A fields."""
+    return value.strip().strip("[]").strip().lower()
+
+
 def _driver_finding(driver_values: list[str]) -> Finding:
     versions = sorted(set(driver_values))
     shown = ", ".join(versions)
@@ -59,47 +68,50 @@ def _driver_finding(driver_values: list[str]) -> Finding:
 
 
 def _persistence_finding(values: list[str]) -> Finding:
-    disabled = sum(1 for value in values if value.lower().startswith("disabled"))
+    normalized = [_normalize(value) for value in values]
+    not_reported = sum(1 for value in normalized if value in _NOT_REPORTED_VALUES)
+    disabled = sum(1 for value in normalized if value.startswith("disabled"))
+    enabled = len(normalized) - disabled - not_reported
     if disabled:
         return Finding(
             check_id="gpu-persistence-mode",
             severity=Severity.LOW,
             status=Status.FAIL,
-            summary=f"persistence mode disabled on {disabled} of {len(values)} GPU(s)",
+            summary=f"persistence mode disabled on {disabled} of {len(normalized)} GPU(s)",
             evidence="without persistence the driver initialises and tears down per client, "
             "adding churn and inconsistent device state",
             remediation="enable persistence mode (nvidia-smi -pm 1) or run nvidia-persistenced",
         )
+    if enabled == len(normalized) and enabled:
+        return Finding(
+            check_id="gpu-persistence-mode",
+            severity=Severity.LOW,
+            status=Status.PASS,
+            summary=f"persistence mode enabled on all {enabled} GPU(s)",
+        )
     return Finding(
         check_id="gpu-persistence-mode",
-        severity=Severity.LOW,
+        severity=Severity.INFO,
         status=Status.PASS,
-        summary=f"persistence mode enabled on all {len(values)} GPU(s)",
+        summary="persistence mode not reported by the driver (N/A or Not Supported)",
+        evidence=f"persistence_mode per GPU: {', '.join(values)}",
     )
 
 
 def _mig_finding(values: list[str]) -> Finding:
-    enabled = sum(1 for value in values if value.lower().startswith("enabled"))
-    if enabled == len(values) and enabled:
+    normalized = [_normalize(value) for value in values]
+    total = len(normalized)
+    enabled = sum(1 for value in normalized if value.startswith("enabled"))
+    not_reported = sum(1 for value in normalized if value in _NOT_REPORTED_VALUES)
+    disabled = total - enabled - not_reported
+    if enabled == total and enabled:
         return Finding(
             check_id="gpu-mig-mode",
             severity=Severity.INFO,
             status=Status.PASS,
-            summary=f"MIG partitioning enabled on all {len(values)} GPU(s)",
+            summary=f"MIG partitioning enabled on all {total} GPU(s)",
         )
-    if enabled:
-        return Finding(
-            check_id="gpu-mig-mode",
-            severity=Severity.LOW,
-            status=Status.FAIL,
-            summary=f"MIG partitioning enabled on only {enabled} of {len(values)} GPU(s)",
-            evidence=(
-                "a mix of partitioned and monolithic GPUs; containers on monolithic "
-                "GPUs share the whole device"
-            ),
-            remediation="enable MIG on the remaining GPUs where the hardware and workloads allow",
-        )
-    if all(value.lower() == "n/a" for value in values):
+    if not_reported == total:
         return Finding(
             check_id="gpu-mig-mode",
             severity=Severity.INFO,
@@ -107,11 +119,28 @@ def _mig_finding(values: list[str]) -> Finding:
             summary="MIG not reported by the driver (hardware may not support it)",
             evidence=f"mig.mode.current per GPU: {', '.join(values)}",
         )
+    if enabled:
+        return Finding(
+            check_id="gpu-mig-mode",
+            severity=Severity.LOW,
+            status=Status.FAIL,
+            summary=f"MIG partitioning enabled on only {enabled} of {total} GPU(s)",
+            evidence=(
+                "a mix of partitioned and monolithic GPUs; containers on monolithic "
+                "GPUs share the whole device"
+            ),
+            remediation="enable MIG on the remaining GPUs where the hardware and workloads allow",
+        )
+    summary = (
+        "MIG partitioning is disabled; each GPU is one shared device"
+        if disabled == total
+        else f"MIG partitioning is disabled on {disabled} of {total} GPU(s)"
+    )
     return Finding(
         check_id="gpu-mig-mode",
         severity=Severity.LOW,
         status=Status.FAIL,
-        summary="MIG partitioning is disabled; each GPU is one shared device",
+        summary=summary,
         evidence=f"mig.mode.current per GPU: {', '.join(values)}",
         remediation=(
             "enable MIG to give workloads isolated GPU slices where the hardware supports it"
@@ -132,33 +161,61 @@ def _gpu_processes_finding(view: HostView) -> Finding:
             evidence=result.stderr.strip() if result is not None else "nvidia-smi not found",
         )
     processes = _parse_compute_apps(view, result.stdout)
-    current = view.current_user()
-    evidence_parts: list[str] = []
-    other_users: set[str] = set()
-    for pid, name, owner in processes:
-        evidence_parts.append(f"pid {pid} ({name}) as {owner}")
-        if owner not in (current, "root", "unknown"):
-            other_users.add(owner)
-    if other_users:
+    evidence_parts = [f"pid {pid} ({name}) as {owner}" for pid, name, owner in processes]
+    evidence = "; ".join(evidence_parts)
+    # Sharing is judged per account, not against the auditing user: a single
+    # tenant audited by root is fine, two distinct non-root accounts sharing
+    # one device is the finding. root-owned processes cannot be attributed to
+    # a container and hidepid can make owners unreadable.
+    owners = {owner for _, _, owner in processes}
+    tenants = sorted(owners - {"root", "unknown"})
+    if len(tenants) > 1:
         return Finding(
             check_id="gpu-process-isolation",
             severity=Severity.MEDIUM,
             status=Status.FAIL,
             summary=(
-                f"GPU processes owned by other users are visible: {', '.join(sorted(other_users))}"
+                f"GPU compute processes from multiple accounts are visible: {', '.join(tenants)}"
             ),
-            evidence="; ".join(evidence_parts),
+            evidence=evidence,
             remediation=(
                 "GPU memory is shared per device; co-tenants can interact with other "
                 "workloads' contexts — separate tenants per GPU or MIG slice"
             ),
         )
+    if "unknown" in owners:
+        return Finding(
+            check_id="gpu-process-isolation",
+            severity=Severity.LOW,
+            status=Status.UNKNOWN,
+            summary="GPU compute process ownership could not be fully determined",
+            evidence=f"{evidence}; some process owners are hidden (hidepid) or already exited",
+            remediation="re-run as root, or relax hidepid on /proc, to attribute GPU processes",
+        )
+    if tenants:
+        return Finding(
+            check_id="gpu-process-isolation",
+            severity=Severity.INFO,
+            status=Status.PASS,
+            summary="GPU compute processes belong to a single non-root account",
+            evidence=evidence,
+        )
+    if owners:
+        return Finding(
+            check_id="gpu-process-isolation",
+            severity=Severity.INFO,
+            status=Status.PASS,
+            summary=(
+                "GPU compute processes all run as root; per-workload attribution is not possible"
+            ),
+            evidence=evidence,
+        )
     return Finding(
         check_id="gpu-process-isolation",
         severity=Severity.INFO,
         status=Status.PASS,
-        summary="no GPU compute processes from other users",
-        evidence="; ".join(evidence_parts) if evidence_parts else "no compute processes on any GPU",
+        summary="no compute processes on any GPU",
+        evidence=evidence,
     )
 
 

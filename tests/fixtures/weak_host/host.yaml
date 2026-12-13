@@ -52,7 +52,7 @@ commands:
     stderr: ""
   "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader":
     returncode: 0
-    stdout: "4242, python\n5100, /usr/bin/dcgm\n"
+    stdout: "4242, python\n5100, /usr/bin/dcgm\n6200, /usr/bin/tritonserver\n"
     stderr: ""
   "ps -o user= -p 4242":
     returncode: 0
@@ -61,6 +61,10 @@ commands:
   "ps -o user= -p 5100":
     returncode: 0
     stdout: "root\n"
+    stderr: ""
+  "ps -o user= -p 6200":
+    returncode: 0
+    stdout: "bob\n"
     stderr: ""
 stats:
   "/var/run/docker.sock":
