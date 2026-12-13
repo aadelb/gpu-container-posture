@@ -8,12 +8,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from gpu_posture.checks.config import ConfigFileState, load_daemon_json
 from gpu_posture.models import Finding, Severity, Status
 from gpu_posture.probes import HostView
 
 logger = logging.getLogger(__name__)
 
-_ROOT_USERS = frozenset({"", "root", "0", "root:root", "0:0"})
+# Whole directories whose bind-mount hands a container host-level control
+# (kernel filesystems, device nodes, all of the host's configuration or
+# runtime state). Individual file mounts such as /etc/localtime are the
+# recommended narrow form and are not flagged.
+_SENSITIVE_MOUNT_SOURCES = frozenset({"/", "/etc", "/run", "/var/run", "/proc", "/sys", "/dev"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +33,14 @@ class ContainerFacts:
     capabilities: tuple[str, ...]
     mounts: tuple[tuple[str, str], ...]
     env: tuple[str, ...]
+    runtime: str = ""
+    device_request_counts: tuple[int | None, ...] = ()
+    cdi_devices: tuple[str, ...] = ()
+    # Whether the container actually reaches the NVIDIA runtime/hooks (an
+    # explicit runtime, any --gpus device request, a CDI device, or an
+    # nvidia daemon default-runtime). Image-baked NVIDIA_* env alone does
+    # nothing without this wiring.
+    nvidia_wired: bool = False
 
 
 DetailFn = Callable[[ContainerFacts], str | None]
@@ -70,27 +83,47 @@ def _inspect_running(view: HostView) -> tuple[list[ContainerFacts] | None, str]:
     if ps.returncode != 0:
         return None, ps.stderr.strip() or f"docker ps exited {ps.returncode}"
     ids = ps.stdout.split()
+    if not ids:
+        return [], ""
+    nvidia_default_runtime = _daemon_default_runtime_is_nvidia(view)
     facts: list[ContainerFacts] = []
     for container_id in ids:
         record = view.run(["docker", "inspect", container_id])
         if record is None or record.returncode != 0:
             logger.warning("docker inspect failed for %s", container_id)
             continue
-        facts.append(_extract_facts(record.stdout, container_id))
-    if not facts and ids:
+        extracted = _extract_facts(record.stdout, container_id, nvidia_default_runtime)
+        if extracted is None:
+            continue
+        facts.append(extracted)
+    if not facts:
         return None, "docker inspect returned no parseable records"
     return facts, ""
 
 
-def _extract_facts(stdout: str, fallback_id: str) -> ContainerFacts:
+def _daemon_default_runtime_is_nvidia(view: HostView) -> bool:
+    daemon, state, _reason = load_daemon_json(view)
+    if daemon is None or state is not ConfigFileState.OK:
+        return False
+    runtime = daemon.get("default-runtime")
+    return isinstance(runtime, str) and "nvidia" in runtime
+
+
+def _extract_facts(
+    stdout: str, fallback_id: str, nvidia_default_runtime: bool
+) -> ContainerFacts | None:
     try:
         parsed = json.loads(stdout)
-        obj = parsed[0] if isinstance(parsed, list) and parsed else {}
     except json.JSONDecodeError:
         logger.warning("unparseable docker inspect output for %s", fallback_id)
-        obj = {}
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        logger.warning("docker inspect returned no records for %s", fallback_id)
+        return None
+    obj = parsed[0]
     if not isinstance(obj, dict):
-        obj = {}
+        logger.warning("docker inspect record for %s is not an object", fallback_id)
+        return None
     config = _dict_of(obj, "Config")
     host_config = _dict_of(obj, "HostConfig")
     mounts_value = obj.get("Mounts")
@@ -104,6 +137,30 @@ def _extract_facts(stdout: str, fallback_id: str) -> ContainerFacts:
     env = tuple(str(e) for e in env_value) if isinstance(env_value, list) else ()
     caps_value = host_config.get("CapAdd")
     caps = tuple(str(c) for c in caps_value) if isinstance(caps_value, list) else ()
+    requests_value = host_config.get("DeviceRequests")
+    requests = (
+        [r for r in requests_value if isinstance(r, dict)]
+        if isinstance(requests_value, list)
+        else []
+    )
+    device_request_counts = tuple(
+        r.get("Count") if isinstance(r.get("Count"), int) else None for r in requests
+    )
+    cdi_devices: list[str] = []
+    for request in requests:
+        devices_value = request.get("DeviceIDs")
+        if isinstance(devices_value, list):
+            cdi_devices.extend(str(device) for device in devices_value)
+    device_ids_value = host_config.get("DeviceIDs")
+    if isinstance(device_ids_value, list):
+        cdi_devices.extend(str(device) for device in device_ids_value)
+    runtime = str(host_config.get("Runtime") or "")
+    nvidia_wired = (
+        "nvidia" in runtime
+        or bool(device_request_counts)
+        or bool(cdi_devices)
+        or nvidia_default_runtime
+    )
     return ContainerFacts(
         name=str(obj.get("Name") or fallback_id).lstrip("/"),
         image=str(config.get("Image") or "?"),
@@ -115,6 +172,10 @@ def _extract_facts(stdout: str, fallback_id: str) -> ContainerFacts:
         capabilities=caps,
         mounts=tuple(mount_pairs),
         env=env,
+        runtime=runtime,
+        device_request_counts=device_request_counts,
+        cdi_devices=tuple(cdi_devices),
+        nvidia_wired=nvidia_wired,
     )
 
 
@@ -176,21 +237,38 @@ def _sock_mount_detail(facts: ContainerFacts) -> str | None:
 
 def _host_mount_detail(facts: ContainerFacts) -> str | None:
     for source, destination in facts.mounts:
-        if source == "/":
-            return f"host root / -> {destination}"
-        if source == "/etc" or source.startswith("/etc/"):
+        normalized = source if source == "/" else source.rstrip("/")
+        if normalized in _SENSITIVE_MOUNT_SOURCES:
             return f"{source} -> {destination}"
     return None
 
 
 def _sysadmin_detail(facts: ContainerFacts) -> str | None:
-    if any(cap.upper() == "SYS_ADMIN" for cap in facts.capabilities):
-        return "CapAdd includes SYS_ADMIN"
+    for cap in facts.capabilities:
+        normalized = cap.upper()
+        if normalized.startswith("CAP_"):
+            normalized = normalized[4:]
+        if normalized in ("SYS_ADMIN", "ALL"):
+            return f"CapAdd includes {cap}"
     return None
 
 
+def _effective_env(facts: ContainerFacts, key: str) -> str | None:
+    """Last occurrence wins: the engine appends overrides after image env."""
+    value: str | None = None
+    for entry in facts.env:
+        name, sep, text = entry.partition("=")
+        if sep and name == key:
+            value = text
+    return value
+
+
 def _all_gpus_detail(facts: ContainerFacts) -> str | None:
-    if "NVIDIA_VISIBLE_DEVICES=all" in facts.env:
+    if any(count == -1 for count in facts.device_request_counts):
+        return "requests every GPU (--gpus all; DeviceRequests count -1)"
+    if "nvidia.com/gpu=all" in facts.cdi_devices:
+        return 'requests every GPU (CDI device "nvidia.com/gpu=all")'
+    if _effective_env(facts, "NVIDIA_VISIBLE_DEVICES") == "all" and facts.nvidia_wired:
         return f"NVIDIA_VISIBLE_DEVICES=all on image {facts.image}"
     return None
 
@@ -205,8 +283,14 @@ def _unpinned_detail(facts: ContainerFacts) -> str | None:
     return f"image {image!r} has a mutable tag but no digest"
 
 
+def _resolves_to_uid0(user: str) -> bool:
+    """docker accepts user specs like 'root', '0', '0:1000', 'root:wheel'."""
+    uid = user.split(":", 1)[0].strip()
+    return uid in ("", "root", "0")
+
+
 def _root_user_detail(facts: ContainerFacts) -> str | None:
-    if facts.user in _ROOT_USERS:
+    if _resolves_to_uid0(facts.user):
         return f"User {facts.user!r} resolves to uid 0"
     return None
 
@@ -238,23 +322,26 @@ _CHECK_SPECS: tuple[CheckSpec, ...] = (
     (
         "container-host-etc-mounts",
         Severity.HIGH,
-        "mount host root or /etc",
+        "mount sensitive host directories",
         _host_mount_detail,
-        "bind-mount only the specific files a container needs, never / or /etc",
+        "bind-mount only the specific files a container needs, never whole "
+        "directories such as /, /etc, /proc, /sys, /dev or /run",
     ),
     (
         "container-sysadmin-capability",
         Severity.HIGH,
         "add the SYS_ADMIN capability",
         _sysadmin_detail,
-        "remove SYS_ADMIN from CapAdd; it enables mount, namespace and ptrace operations",
+        "remove SYS_ADMIN (and ALL) from CapAdd; SYS_ADMIN enables mount, "
+        "namespace and ptrace operations",
     ),
     (
         "container-all-gpus",
         Severity.MEDIUM,
-        "request every GPU (NVIDIA_VISIBLE_DEVICES=all)",
+        "request every GPU (--gpus all, CDI all, or NVIDIA_VISIBLE_DEVICES=all)",
         _all_gpus_detail,
-        "pin NVIDIA_VISIBLE_DEVICES to the devices the workload needs, or use CDI device names",
+        "pin the devices the workload needs: --gpus with a device list, CDI "
+        "device names, or a pinned NVIDIA_VISIBLE_DEVICES",
     ),
     (
         "container-image-pinning",
