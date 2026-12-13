@@ -69,3 +69,72 @@ def test_unparseable_daemon_json_reports_unknown(tmp_path: Path) -> None:
     (target / "daemon.json").write_text("{not json", encoding="utf-8")
     findings = by_id(FakeHostView(root))
     assert findings["docker-default-runtime"].status is Status.UNKNOWN
+
+
+def _write_toolkit_config(directory: Path, text: str) -> FakeHostView:
+    directory.mkdir(parents=True, exist_ok=True)
+    write_host(directory)
+    target = directory / "files" / "etc" / "nvidia-container-runtime"
+    target.mkdir(parents=True)
+    (target / "config.toml").write_text(text, encoding="utf-8")
+    return FakeHostView(directory)
+
+
+def test_bare_ldconfig_path_fails_as_container_relative(tmp_path: Path) -> None:
+    # A path WITHOUT the leading @ is resolved inside the container rootfs,
+    # so even /sbin/ldconfig must not be whitelisted as a stock host path.
+    host = _write_toolkit_config(tmp_path, '[nvidia-container-cli]\nldconfig = "/sbin/ldconfig"\n')
+    findings = by_id(host)
+    finding = findings["toolkit-ldconfig-path"]
+    assert finding.status is Status.FAIL
+    assert finding.severity is Severity.LOW
+    assert "container rootfs" in finding.summary
+
+
+def test_stock_host_ldconfig_paths_pass(tmp_path: Path) -> None:
+    for value in ("@/sbin/ldconfig", "@/sbin/ldconfig.real"):
+        case_dir = tmp_path / value.strip("@").replace("/", "_")
+        host = _write_toolkit_config(case_dir, f'[nvidia-container-cli]\nldconfig = "{value}"\n')
+        finding = by_id(host)["toolkit-ldconfig-path"]
+        assert finding.status is Status.PASS, value
+        assert "stock host path" in finding.summary
+
+
+def test_custom_at_prefixed_ldconfig_path_fails_with_host_hint(tmp_path: Path) -> None:
+    host = _write_toolkit_config(
+        tmp_path, '[nvidia-container-cli]\nldconfig = "@/opt/vendor/ldconfig"\n'
+    )
+    finding = by_id(host)["toolkit-ldconfig-path"]
+    assert finding.status is Status.FAIL
+    assert "host rootfs" in finding.remediation
+
+
+def test_unreadable_toolkit_config_reports_unknown(tmp_path: Path) -> None:
+    case_dir = tmp_path / "unreadable"
+    case_dir.mkdir()
+    host = FakeHostView(
+        write_host(case_dir, unreadable=["/etc/nvidia-container-runtime/config.toml"])
+    )
+    findings = by_id(host)
+    finding = findings["toolkit-config"]
+    assert finding.status is Status.UNKNOWN
+    assert "not readable" in finding.summary
+
+
+def test_daemon_json_not_an_object_reports_unknown(tmp_path: Path) -> None:
+    root = write_host(tmp_path)
+    target = root / "files" / "etc" / "docker"
+    target.mkdir(parents=True)
+    (target / "daemon.json").write_text("[]", encoding="utf-8")
+    findings = by_id(FakeHostView(root))
+    finding = findings["docker-default-runtime"]
+    assert finding.status is Status.UNKNOWN
+    assert finding.severity is Severity.LOW
+
+
+def test_unreadable_daemon_json_reports_unknown(tmp_path: Path) -> None:
+    host = FakeHostView(write_host(tmp_path, unreadable=["/etc/docker/daemon.json"]))
+    findings = by_id(host)
+    finding = findings["docker-default-runtime"]
+    assert finding.status is Status.UNKNOWN
+    assert "not readable" in finding.summary

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import tomllib
+from enum import StrEnum
 from typing import Any
 
 from gpu_posture.models import Finding, Severity, Status
-from gpu_posture.probes import HostView
+from gpu_posture.probes import NOT_PRESENT, HostView
 
 logger = logging.getLogger(__name__)
 
@@ -17,42 +18,75 @@ DOCKER_DAEMON_JSON_PATH = "/etc/docker/daemon.json"
 CDI_SPEC_DIRS = ("/etc/cdi", "/var/run/cdi")
 CDI_SPEC_SUFFIXES = (".yaml", ".yml", ".json")
 
-# ldconfig values the toolkit itself ships; anything else is worth a review.
-KNOWN_LDCONFIG_PATHS = frozenset(
-    {"/sbin/ldconfig", "@/sbin/ldconfig", "/sbin/ldconfig.real", "@/sbin/ldconfig.real"}
+# ldconfig values the toolkit itself ships, in host-relative (@-prefixed)
+# form. The toolkit default is "@/sbin/ldconfig", normalised to
+# "@/sbin/ldconfig.real" on Debian-like hosts where /sbin/ldconfig is a
+# wrapper script; a path WITHOUT the @ is resolved inside the container
+# rootfs instead (and modern toolkit versions reject it outright).
+_STOCK_HOST_LDCONFIG_PATHS = frozenset(
+    {
+        "@/sbin/ldconfig",
+        "@/sbin/ldconfig.real",
+        "@/usr/sbin/ldconfig",
+        "@/usr/sbin/ldconfig.real",
+    }
 )
 
 
-def load_toolkit_config(view: HostView) -> tuple[dict[str, Any] | None, str]:
-    text = view.read_file(TOOLKIT_CONFIG_PATH)
-    if text is None:
-        return None, f"{TOOLKIT_CONFIG_PATH} not present or not readable"
+class ConfigFileState(StrEnum):
+    """Why a configuration file could not be loaded, when it could not."""
+
+    OK = "ok"
+    MISSING = "missing"
+    UNREADABLE = "unreadable"
+    UNPARSEABLE = "unparseable"
+    INVALID = "invalid"
+
+
+def load_toolkit_config(
+    view: HostView,
+) -> tuple[dict[str, Any] | None, ConfigFileState, str]:
+    contents = view.read_file_checked(TOOLKIT_CONFIG_PATH)
+    if contents.text is None:
+        if contents.problem == NOT_PRESENT:
+            return None, ConfigFileState.MISSING, contents.problem
+        return None, ConfigFileState.UNREADABLE, contents.problem or "unreadable"
     try:
-        parsed = tomllib.loads(text)
+        parsed = tomllib.loads(contents.text)
     except tomllib.TOMLDecodeError as exc:
-        return None, f"{TOOLKIT_CONFIG_PATH} is unparseable: {exc}"
-    return parsed, "ok"
+        return None, ConfigFileState.UNPARSEABLE, f"{TOOLKIT_CONFIG_PATH} is unparseable: {exc}"
+    if not isinstance(parsed, dict):  # defensive: TOML roots are always tables
+        return None, ConfigFileState.INVALID, f"{TOOLKIT_CONFIG_PATH} is not a TOML table"
+    return parsed, ConfigFileState.OK, "ok"
 
 
-def load_daemon_json(view: HostView) -> tuple[dict[str, Any] | None, str]:
+def load_daemon_json(
+    view: HostView,
+) -> tuple[dict[str, Any] | None, ConfigFileState, str]:
     """Parse /etc/docker/daemon.json; shared with the exposure check group."""
-    text = view.read_file(DOCKER_DAEMON_JSON_PATH)
-    if text is None:
-        return None, f"{DOCKER_DAEMON_JSON_PATH} not present or not readable"
+    contents = view.read_file_checked(DOCKER_DAEMON_JSON_PATH)
+    if contents.text is None:
+        if contents.problem == NOT_PRESENT:
+            return None, ConfigFileState.MISSING, contents.problem
+        return None, ConfigFileState.UNREADABLE, contents.problem or "unreadable"
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(contents.text)
     except json.JSONDecodeError as exc:
-        return None, f"{DOCKER_DAEMON_JSON_PATH} is unparseable: {exc}"
+        return None, ConfigFileState.UNPARSEABLE, f"{DOCKER_DAEMON_JSON_PATH} is unparseable: {exc}"
     if not isinstance(parsed, dict):
-        return None, f"{DOCKER_DAEMON_JSON_PATH} is not a JSON object"
-    return parsed, "ok"
+        return (
+            None,
+            ConfigFileState.INVALID,
+            f"{DOCKER_DAEMON_JSON_PATH} is not a JSON object",
+        )
+    return parsed, ConfigFileState.OK, "ok"
 
 
 def run_checks(view: HostView) -> list[Finding]:
     findings: list[Finding] = []
-    config, reason = load_toolkit_config(view)
+    config, state, reason = load_toolkit_config(view)
     if config is None:
-        findings.append(_config_unavailable(reason))
+        findings.append(_config_unavailable(state, reason))
     else:
         findings.extend(_toolkit_setting_findings(config))
     findings.append(_cdi_finding(view))
@@ -60,8 +94,19 @@ def run_checks(view: HostView) -> list[Finding]:
     return findings
 
 
-def _config_unavailable(reason: str) -> Finding:
-    if "unparseable" in reason:
+def _config_unavailable(state: ConfigFileState, reason: str) -> Finding:
+    if state is ConfigFileState.UNREADABLE:
+        return Finding(
+            check_id="toolkit-config",
+            severity=Severity.LOW,
+            status=Status.UNKNOWN,
+            summary="Toolkit configuration is present but not readable",
+            evidence=reason,
+            remediation=(
+                f"re-run with permission to read {TOOLKIT_CONFIG_PATH} (root), or fix the file mode"
+            ),
+        )
+    if state in (ConfigFileState.UNPARSEABLE, ConfigFileState.INVALID):
         return Finding(
             check_id="toolkit-config",
             severity=Severity.LOW,
@@ -152,27 +197,41 @@ def _ldconfig_path(cli: dict[str, Any]) -> Finding:
             severity=Severity.LOW,
             status=Status.PASS,
             summary="ldconfig uses the toolkit default",
-            evidence="ldconfig key unset; the toolkit resolves the host ldconfig itself",
+            evidence="ldconfig key unset; the toolkit default (@/sbin/ldconfig) applies",
         )
     text = str(value)
-    if text in KNOWN_LDCONFIG_PATHS:
+    if not text.startswith("@"):
+        return Finding(
+            check_id="toolkit-ldconfig-path",
+            severity=Severity.LOW,
+            status=Status.FAIL,
+            summary="ldconfig resolves inside the container rootfs",
+            evidence=f"ldconfig = {text!r} (no leading @)",
+            remediation=(
+                "prefix the path with @ so the host's ldconfig binary is used; "
+                "a container-relative path lets a compromised container influence "
+                "host library loading"
+            ),
+        )
+    if text in _STOCK_HOST_LDCONFIG_PATHS:
         return Finding(
             check_id="toolkit-ldconfig-path",
             severity=Severity.LOW,
             status=Status.PASS,
             summary="ldconfig points at a known stock host path",
-            evidence=f"ldconfig = {text!r}",
+            evidence=f"ldconfig = {text!r} (@ means the host rootfs is used)",
         )
     return Finding(
         check_id="toolkit-ldconfig-path",
         severity=Severity.LOW,
         status=Status.FAIL,
-        summary="ldconfig points at a non-default path; verify it is host-controlled",
+        summary="ldconfig points at a non-default host path; verify it is host-controlled",
         evidence=f"ldconfig = {text!r}",
         remediation=(
-            "confirm the path is a host rootfs binary (a leading @ means: resolve "
-            "inside the container rootfs); writable or container-supplied paths let "
-            "a compromised container influence host library loading"
+            "confirm the path names a root-owned binary on the host rootfs (the "
+            "leading @ resolves it against the host, not the container); a "
+            "writable or container-supplied path lets a compromised container "
+            "influence host library loading"
         ),
     )
 
@@ -206,9 +265,11 @@ def _cdi_finding(view: HostView) -> Finding:
 
 
 def _default_runtime_findings(view: HostView) -> list[Finding]:
-    daemon, reason = load_daemon_json(view)
+    daemon, state, reason = load_daemon_json(view)
     if daemon is None:
-        return [_daemon_json_absent_finding(reason)]
+        if state is ConfigFileState.MISSING:
+            return [_daemon_json_absent_finding()]
+        return [_daemon_json_unavailable_finding(state, reason)]
     runtime = daemon.get("default-runtime")
     if isinstance(runtime, str) and "nvidia" in runtime:
         return [_nvidia_default_runtime_finding(runtime)]
@@ -224,22 +285,32 @@ def _default_runtime_findings(view: HostView) -> list[Finding]:
     ]
 
 
-def _daemon_json_absent_finding(reason: str) -> Finding:
-    if "unparseable" in reason:
-        return Finding(
-            check_id="docker-default-runtime",
-            severity=Severity.LOW,
-            status=Status.UNKNOWN,
-            summary="Docker daemon configuration could not be parsed",
-            evidence=reason,
-            remediation="fix the JSON syntax and re-run",
-        )
+def _daemon_json_absent_finding() -> Finding:
     return Finding(
         check_id="docker-default-runtime",
         severity=Severity.INFO,
         status=Status.PASS,
         summary="no /etc/docker/daemon.json; Docker defaults apply",
         evidence="default runtime is runc; the NVIDIA runtime must be requested explicitly",
+    )
+
+
+def _daemon_json_unavailable_finding(state: ConfigFileState, reason: str) -> Finding:
+    if state is ConfigFileState.UNREADABLE:
+        summary = "Docker daemon configuration is present but not readable"
+        remediation = (
+            f"re-run with permission to read {DOCKER_DAEMON_JSON_PATH} (root), or fix the file mode"
+        )
+    else:
+        summary = "Docker daemon configuration could not be parsed"
+        remediation = "fix the JSON syntax and re-run"
+    return Finding(
+        check_id="docker-default-runtime",
+        severity=Severity.LOW,
+        status=Status.UNKNOWN,
+        summary=summary,
+        evidence=reason,
+        remediation=remediation,
     )
 
 

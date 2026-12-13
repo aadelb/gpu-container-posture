@@ -7,7 +7,7 @@ import logging
 import stat as stat_module
 from typing import Any
 
-from gpu_posture.checks.config import load_daemon_json
+from gpu_posture.checks.config import ConfigFileState, load_daemon_json
 from gpu_posture.models import Finding, Severity, Status
 from gpu_posture.probes import HostView
 
@@ -24,12 +24,12 @@ _ROOT_EQUIVALENT_NOTE = (
 
 def run_checks(view: HostView) -> list[Finding]:
     findings = [_docker_group_finding(view), _socket_finding(view)]
-    daemon, reason = load_daemon_json(view)
-    if daemon is not None or "unparseable" not in reason:
+    daemon, state, reason = load_daemon_json(view)
+    if daemon is not None or state is ConfigFileState.MISSING:
         security_options = _docker_security_options(view)
         findings.extend(_daemon_findings(daemon, reason, security_options))
     else:
-        findings.append(_daemon_unparseable(reason))
+        findings.append(_daemon_unavailable_finding(state, reason))
     return findings
 
 
@@ -135,13 +135,33 @@ def _socket_finding(view: HostView) -> Finding:
             evidence=f"mode {perms:04o}, uid {info.uid}, gid {info.gid}",
             remediation="keep the socket owned by root with the docker group for access control",
         )
+    group_name = _group_name_of_gid(view, info.gid)
     return Finding(
         check_id="docker-socket-permissions",
         severity=Severity.HIGH,
         status=Status.PASS,
-        summary=f"{path} permissions are scoped to root and the docker group",
-        evidence=f"mode {perms:04o}, uid {info.uid}, gid {info.gid}",
+        summary=f"{path} permissions are scoped to {_socket_scope(perms, group_name, info.gid)}",
+        evidence=(
+            f"mode {perms:04o}, uid {info.uid}, gid {info.gid}"
+            + (f" (group {group_name})" if group_name else "")
+        ),
     )
+
+
+def _socket_scope(perms: int, group_name: str | None, gid: int) -> str:
+    if not perms & 0o070:
+        return "root only"
+    if group_name == _DOCKER_GROUP:
+        return "root and the docker group"
+    return f"root and group {group_name or gid}"
+
+
+def _group_name_of_gid(view: HostView, gid: int) -> str | None:
+    result = view.run(["getent", "group", str(gid)])
+    if result is None or result.returncode != 0:
+        return None
+    name = result.stdout.split(":", 1)[0].strip()
+    return name or None
 
 
 def _tcp_listener_finding(daemon: dict[str, Any] | None, reason: str) -> Finding:
@@ -151,11 +171,18 @@ def _tcp_listener_finding(daemon: dict[str, Any] | None, reason: str) -> Finding
             severity=Severity.INFO,
             status=Status.PASS,
             summary="no daemon.json to declare TCP listeners",
-            evidence=f"{reason}; on systemd hosts also check the dockerd unit for -H tcp://",
+            evidence=f"daemon.json {reason}; on systemd hosts also check the dockerd unit for -H tcp://",
         )
-    hosts_value = daemon.get("hosts", [])
-    hosts = [hosts_value] if isinstance(hosts_value, str) else [str(h) for h in hosts_value]
-    tcp_hosts = [h for h in hosts if h.startswith("tcp://")]
+    hosts_value = daemon.get("hosts")
+    if hosts_value is None:
+        hosts: list[str] = []
+    elif isinstance(hosts_value, str):
+        hosts = [hosts_value]
+    elif isinstance(hosts_value, list):
+        hosts = [str(host) for host in hosts_value]
+    else:
+        hosts = []
+    tcp_hosts = [host for host in hosts if _is_tcp_host(host)]
     if not tcp_hosts:
         return Finding(
             check_id="docker-tcp-listener",
@@ -188,10 +215,15 @@ def _tcp_listener_finding(daemon: dict[str, Any] | None, reason: str) -> Finding
     )
 
 
+def _is_tcp_host(host: str) -> bool:
+    text = host.strip().lower()
+    return text.startswith("tcp://") or ("//" not in text and ":" in text)
+
+
 def _userns_finding(daemon: dict[str, Any] | None, security_options: list[str] | None) -> Finding:
     remap = daemon.get("userns-remap") if daemon is not None else None
     userns_flag = security_options is not None and any("userns" in opt for opt in security_options)
-    if remap is not None:
+    if remap:
         return Finding(
             check_id="docker-userns-remap",
             severity=Severity.LOW,
@@ -284,12 +316,18 @@ def _docker_security_options(view: HostView) -> list[str] | None:
     return [str(item) for item in parsed]
 
 
-def _daemon_unparseable(reason: str) -> Finding:
+def _daemon_unavailable_finding(state: ConfigFileState, reason: str) -> Finding:
+    if state is ConfigFileState.UNREADABLE:
+        summary = "Docker daemon configuration is present but not readable"
+        remediation = "re-run with permission to read /etc/docker/daemon.json (root)"
+    else:
+        summary = "Docker daemon configuration could not be parsed"
+        remediation = "fix the JSON syntax and re-run"
     return Finding(
         check_id="docker-daemon-json",
         severity=Severity.LOW,
         status=Status.UNKNOWN,
-        summary="Docker daemon configuration could not be parsed",
+        summary=summary,
         evidence=reason,
-        remediation="fix the JSON syntax and re-run",
+        remediation=remediation,
     )

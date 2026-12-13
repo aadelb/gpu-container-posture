@@ -90,3 +90,102 @@ def test_group_absent_reports_pass(tmp_path: Path) -> None:
     )
     findings = by_id(host)
     assert findings["docker-group-members"].status is Status.PASS
+
+
+def _daemon_json_host(tmp_path: Path, subdir: str, daemon_json: str) -> FakeHostView:
+    case_dir = tmp_path / subdir
+    case_dir.mkdir()
+    docker_dir = case_dir / "files" / "etc" / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "daemon.json").write_text(daemon_json, encoding="utf-8")
+    return FakeHostView(write_host(case_dir))
+
+
+def test_hosts_null_does_not_crash(tmp_path: Path) -> None:
+    host = _daemon_json_host(tmp_path, "hosts-null", '{"hosts": null}')
+    findings = by_id(host)
+    tcp = findings["docker-tcp-listener"]
+    assert tcp.status is Status.PASS
+    assert "unset" in tcp.evidence
+
+
+def test_tcp_scheme_case_and_bare_host_port_detected(tmp_path: Path) -> None:
+    for index, entry in enumerate(("TCP://0.0.0.0:2375", "0.0.0.0:2375")):
+        host = _daemon_json_host(tmp_path, f"tcp-{index}", f'{{"hosts": ["{entry}"]}}')
+        finding = by_id(host)["docker-tcp-listener"]
+        assert finding.status is Status.FAIL, entry
+        assert entry in finding.evidence
+
+
+def test_empty_userns_remap_is_not_treated_as_enabled(tmp_path: Path) -> None:
+    host = _daemon_json_host(tmp_path, "userns-empty", '{"userns-remap": ""}')
+    finding = by_id(host)["docker-userns-remap"]
+    assert finding.status is Status.FAIL
+
+
+def test_socket_scoped_to_docker_group_names_it(tmp_path: Path) -> None:
+    host = FakeHostView(
+        write_host(
+            tmp_path,
+            stats={"/var/run/docker.sock": {"mode": "0660", "uid": 0, "gid": 132}},
+            commands={
+                "getent group 132": {
+                    "returncode": 0,
+                    "stdout": "docker:x:132:alice\n",
+                    "stderr": "",
+                }
+            },
+        )
+    )
+    finding = by_id(host)["docker-socket-permissions"]
+    assert finding.status is Status.PASS
+    assert "docker group" in finding.summary
+    assert "group docker" in finding.evidence
+
+
+def test_socket_group_other_than_docker_reported_accurately(tmp_path: Path) -> None:
+    host = FakeHostView(
+        write_host(
+            tmp_path,
+            stats={"/var/run/docker.sock": {"mode": "0660", "uid": 0, "gid": 1000}},
+            commands={
+                "getent group 1000": {"returncode": 0, "stdout": "users:x:1000:\n", "stderr": ""}
+            },
+        )
+    )
+    finding = by_id(host)["docker-socket-permissions"]
+    assert finding.status is Status.PASS
+    assert "group users" in finding.summary
+    assert "docker group" not in finding.summary
+
+
+def test_socket_root_only_mode_scoped_to_root(tmp_path: Path) -> None:
+    host = FakeHostView(
+        write_host(tmp_path, stats={"/var/run/docker.sock": {"mode": "0600", "uid": 0, "gid": 0}})
+    )
+    finding = by_id(host)["docker-socket-permissions"]
+    assert finding.status is Status.PASS
+    assert "root only" in finding.summary
+
+
+def test_unreadable_daemon_json_reports_unknown(tmp_path: Path) -> None:
+    case_dir = tmp_path / "unreadable"
+    case_dir.mkdir()
+    host = FakeHostView(write_host(case_dir, unreadable=["/etc/docker/daemon.json"]))
+    findings = by_id(host)
+    finding = findings["docker-daemon-json"]
+    assert finding.status is Status.UNKNOWN
+    assert finding.severity is Severity.LOW
+    assert "not readable" in finding.summary
+    # the daemon findings that silently PASS/FAIL on absent data are withheld
+    assert "docker-tcp-listener" not in findings
+    assert "docker-userns-remap" not in findings
+    assert "docker-no-new-privileges" not in findings
+
+
+def test_daemon_json_not_an_object_reports_unknown(tmp_path: Path) -> None:
+    host = _daemon_json_host(tmp_path, "not-object", "[]")
+    findings = by_id(host)
+    finding = findings["docker-daemon-json"]
+    assert finding.status is Status.UNKNOWN
+    assert "docker-tcp-listener" not in findings
