@@ -1,0 +1,26 @@
+# Advisory data bundled with gpu-container-posture.
+# Component versions are compared with packaging.version semantics:
+# an installed version strictly lower than `fixed` is affected.
+advisories:
+  - id: CVE-2024-0132
+    component: nvidia-container-toolkit
+    affected: "< 1.16.2"
+    fixed: "1.16.2"
+    title: "Container escape via time-of-check/time-of-use (TOCTOU) race when mounting container directories"
+    severity: high
+    source: https://nvd.nist.gov/vuln/detail/CVE-2024-0132
+  - id: CVE-2025-23359
+    component: nvidia-container-toolkit
+    affected: "< 1.17.4"
+    fixed: "1.17.4"
+    title: "Container escape; incomplete fix for CVE-2024-0132"
+    severity: high
+    source: https://nvd.nist.gov/vuln/detail/CVE-2025-23359
+  - id: CVE-2025-23266
+    component: nvidia-container-toolkit
+    affected: "< 1.17.8"
+    fixed: "1.17.8"
+    title: "Container escape via control of the hook execution environment"
+    severity: high
+    cvss: 9.0
+    source: https://nvd.nist.gov/vuln/detail/CVE-2025-23266
