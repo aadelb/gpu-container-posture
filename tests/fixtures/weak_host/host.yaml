@@ -50,19 +50,19 @@ commands:
     returncode: 0
     stdout: "Disabled\nDisabled\n"
     stderr: ""
-  "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader":
+  "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader":
     returncode: 0
-    stdout: "4242, python\n5100, /usr/bin/dcgm\n6200, /usr/bin/tritonserver\n"
+    stdout: "GPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a, 4242, python\nGPU-8c1d4e6f-2a3b-4c5d-8e9f-0a1b2c3d4e5f, 5100, /usr/bin/dcgm\nGPU-3f9a2b7c-8d41-4e6a-9c2f-5a1b2d3e4f5a, 6200, /usr/bin/tritonserver\n"
     stderr: ""
-  "ps -o user= -p 4242":
+  "ps -o user:64= -p 4242":
     returncode: 0
     stdout: "alice\n"
     stderr: ""
-  "ps -o user= -p 5100":
+  "ps -o user:64= -p 5100":
     returncode: 0
     stdout: "root\n"
     stderr: ""
-  "ps -o user= -p 6200":
+  "ps -o user:64= -p 6200":
     returncode: 0
     stdout: "bob\n"
     stderr: ""

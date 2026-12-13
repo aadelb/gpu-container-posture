@@ -40,7 +40,7 @@ commands:
     returncode: 0
     stdout: "Enabled\n"
     stderr: ""
-  "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader":
+  "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name --format=csv,noheader":
     returncode: 0
     stdout: ""
     stderr: ""

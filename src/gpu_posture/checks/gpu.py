@@ -150,7 +150,11 @@ def _mig_finding(values: list[str]) -> Finding:
 
 def _gpu_processes_finding(view: HostView) -> Finding:
     result = view.run(
-        ["nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader"]
+        [
+            "nvidia-smi",
+            "--query-compute-apps=gpu_uuid,pid,process_name",
+            "--format=csv,noheader",
+        ]
     )
     if result is None or result.returncode != 0:
         return Finding(
@@ -161,21 +165,32 @@ def _gpu_processes_finding(view: HostView) -> Finding:
             evidence=result.stderr.strip() if result is not None else "nvidia-smi not found",
         )
     processes = _parse_compute_apps(view, result.stdout)
-    evidence_parts = [f"pid {pid} ({name}) as {owner}" for pid, name, owner in processes]
+    evidence_parts = [
+        f"gpu {uuid} pid {pid} ({name}) as {owner}" for uuid, pid, name, owner in processes
+    ]
     evidence = "; ".join(evidence_parts)
-    # Sharing is judged per account, not against the auditing user: a single
-    # tenant audited by root is fine, two distinct non-root accounts sharing
-    # one device is the finding. root-owned processes cannot be attributed to
-    # a container and hidepid can make owners unreadable.
-    owners = {owner for _, _, owner in processes}
-    tenants = sorted(owners - {"root", "unknown"})
-    if len(tenants) > 1:
+    # Sharing is judged per GPU device (grouped by gpu_uuid), not host-wide:
+    # tenants pinned to separate GPUs are this check's own remediation and
+    # must pass; two distinct non-root accounts on one device is the finding.
+    # root-owned processes cannot be attributed to a container and hidepid
+    # can make owners unreadable.
+    owners_by_gpu: dict[str, set[str]] = {}
+    for uuid, _, _, owner in processes:
+        owners_by_gpu.setdefault(uuid, set()).add(owner)
+    shared_gpus = sorted(
+        uuid for uuid, owners in owners_by_gpu.items() if len(owners - {"root", "unknown"}) > 1
+    )
+    if shared_gpus:
+        shared_tenants = sorted(
+            {owner for uuid in shared_gpus for owner in owners_by_gpu[uuid] - {"root", "unknown"}}
+        )
         return Finding(
             check_id="gpu-process-isolation",
             severity=Severity.MEDIUM,
             status=Status.FAIL,
             summary=(
-                f"GPU compute processes from multiple accounts are visible: {', '.join(tenants)}"
+                "GPU compute processes from multiple accounts share one device: "
+                f"{', '.join(shared_tenants)}"
             ),
             evidence=evidence,
             remediation=(
@@ -183,7 +198,7 @@ def _gpu_processes_finding(view: HostView) -> Finding:
                 "workloads' contexts — separate tenants per GPU or MIG slice"
             ),
         )
-    if "unknown" in owners:
+    if any("unknown" in owners for owners in owners_by_gpu.values()):
         return Finding(
             check_id="gpu-process-isolation",
             severity=Severity.LOW,
@@ -192,15 +207,25 @@ def _gpu_processes_finding(view: HostView) -> Finding:
             evidence=f"{evidence}; some process owners are hidden (hidepid) or already exited",
             remediation="re-run as root, or relax hidepid on /proc, to attribute GPU processes",
         )
+    tenants = sorted(
+        {owner for owners in owners_by_gpu.values() for owner in owners} - {"root", "unknown"}
+    )
+    root_gpus = sorted(uuid for uuid, owners in owners_by_gpu.items() if "root" in owners)
     if tenants:
+        summary = "GPU compute processes belong to a single non-root account per device"
+        if root_gpus:
+            summary += (
+                f"; root-owned processes also run on {len(root_gpus)} of the device(s) "
+                "and cannot be attributed per workload"
+            )
         return Finding(
             check_id="gpu-process-isolation",
             severity=Severity.INFO,
             status=Status.PASS,
-            summary="GPU compute processes belong to a single non-root account",
+            summary=summary,
             evidence=evidence,
         )
-    if owners:
+    if owners_by_gpu:
         return Finding(
             check_id="gpu-process-isolation",
             severity=Severity.INFO,
@@ -219,24 +244,27 @@ def _gpu_processes_finding(view: HostView) -> Finding:
     )
 
 
-def _parse_compute_apps(view: HostView, stdout: str) -> list[tuple[str, str, str]]:
-    """Return (pid, process_name, owner) rows for visible GPU compute apps."""
-    processes: list[tuple[str, str, str]] = []
+def _parse_compute_apps(view: HostView, stdout: str) -> list[tuple[str, str, str, str]]:
+    """Return (gpu_uuid, pid, process_name, owner) rows for visible compute apps."""
+    processes: list[tuple[str, str, str, str]] = []
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
-        pid, _, name = line.partition(",")
+        uuid, _, rest = line.partition(",")
+        pid, _, name = rest.partition(",")
         pid = pid.strip()
         if not pid.isdigit():
             logger.debug("skipping non-numeric compute app pid %r", pid)
             continue
-        processes.append((pid, name.strip() or "?", _owner_of(view, pid)))
+        processes.append((uuid.strip(), pid, name.strip() or "?", _owner_of(view, pid)))
     return processes
 
 
 def _owner_of(view: HostView, pid: str) -> str:
-    result = view.run(["ps", "-o", "user=", "-p", pid])
+    # An explicit column width keeps procps from truncating long usernames
+    # to 7 chars plus "+" (tenant-alpha and tenant-beta must stay distinct).
+    result = view.run(["ps", "-o", "user:64=", "-p", pid])
     if result is not None and result.returncode == 0:
         lines = result.stdout.split()
         if lines:
